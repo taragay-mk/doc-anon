@@ -1,0 +1,26 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ ! -t 0 ]; then
+    has_non_delete=0
+    while read -r _local_ref local_sha _remote_ref _remote_sha; do
+        case "$local_sha" in
+            *[!0]*) has_non_delete=1 ;;
+        esac
+    done
+    if [ "$has_non_delete" -eq 0 ]; then
+        exit 0
+    fi
+fi
+
+if ! command -v uv >/dev/null 2>&1; then
+    echo "[pre-push] Error: 'uv' command not found in PATH." >&2
+    exit 1
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+
+uv sync --locked
+uv run ruff check .
+uv run ruff format --check .
+uv run pytest

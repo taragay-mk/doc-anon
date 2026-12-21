@@ -1,0 +1,41 @@
+# doc-anon örnek kural dosyası (tamamen kurgusal örnekler içerir).
+# Kullanmak için bu dosyayı `rules.toml` adıyla kopyalayın; `rules.toml` .gitignore altındadır.
+
+[rules]
+# Maskelemeden hariç tutulacak kelimeler (büyük/küçük harf duyarsız, Türkçe uyumlu)
+whitelist = [
+    "ANKARA",
+    "ISTANBUL",
+    "VERGI DAIRESI",
+]
+
+# Opsiyonel: PDF içinde Türkçe karakterli özel takma ad kullanırsanız Unicode TTF font yolu.
+# Boş bırakılırsa ASCII takma adlarda dahili font, Türkçe karakter gerektiğinde sistem TTF'i kullanılır.
+font_file = ""
+
+[detectors]
+# Otomatik algılayıcılar (true = açık, false = kapalı)
+vkn = true
+tckn = true
+iban = true
+mersis = true
+email = true
+phone = true
+
+[companies]
+# Şirket eşleşmeleri: değer "" bırakılırsa deterministik FIRMA_01, FIRMA_02... atanır.
+"ORNEK TICARET A.S." = ""
+"Deneme Lojistik Ltd." = "FIRMA_LOJISTIK"
+
+[people]
+# Kişi adı eşleşmeleri: değer "" bırakılırsa KISI_01, KISI_02... atanır.
+"Ali Veli" = ""
+"Ayse Yilmaz" = "KISI_DENEME"
+
+[addresses]
+# Adres eşleşmeleri: değer "" bırakılırsa ADRES_01, ADRES_02... atanır.
+"Ornek Mah. Deneme Cad. No: 12 Kat: 3" = ""
+
+[custom]
+# Diğer özel metinler (müşteri kodu, dosya no vb.): değer "" bırakılırsa OZEL_01... atanır.
+"PROJE-TEST-99" = "OZEL_PROJE"
