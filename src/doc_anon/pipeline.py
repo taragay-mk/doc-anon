@@ -131,6 +131,7 @@ class PipelineContext:
             ollama_timeout,
             self.source_overrides,
             self.warnings,
+            profile=self.profile,
         )
         return self.effective_rules
 

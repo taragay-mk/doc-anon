@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from doc_anon.config import AnonRules
+from doc_anon.config import AnonRules, load_profile
 from doc_anon.detectors import detect_sensitive_spans
 from doc_anon.entities import (
     extract_aggressive_person_spans,
     extract_company_spans,
     extract_labeled_person_spans,
+    has_company_legal_suffix,
     is_non_entity_company,
+    is_stopword_or_company_like_person,
 )
 from doc_anon.mapper import AnonMapper
 
@@ -213,3 +215,45 @@ def test_detect_priority_rules_over_auto_and_company_over_person() -> None:
     by_text = {s.text: s.category for s in spans}
     assert by_text["Özel Proje A.Ş."] == "OZEL"
     assert by_text["Ahmet Yılmaz"] == "KISI"
+
+
+def test_generic_profile_does_not_trigger_tr_legal_suffixes_or_geo_stopwords() -> None:
+    generic = load_profile("generic")
+    for sample in (
+        "ORNEK A.Ş.",
+        "Marmara Lojistik LTD. ŞTİ.",
+        "YILDIZ TİCARET LİMİTED Şİ",
+        "ORNEK İNŞ.NAK.TAAH.SAN.VE.TİC.LTD.ŞTİ.",
+        "A.B.C.D.E.F.LTD ŞTİ",
+        "DENEME ENERJİ AŞ",
+    ):
+        assert has_company_legal_suffix(sample, profile=generic) is False
+        assert extract_company_spans(sample, profile=generic) == []
+
+    # Full end-to-end detector call with generic profile must not detect TR legal suffix firms
+    spans = detect_sensitive_spans("Satıcı: ORNEK A.Ş.", AnonRules(), profile=generic)
+    assert all(s.category != "FIRMA" for s in spans)
+
+    # TR geo/month/day words are NOT stopwords under the isolated generic profile
+    for tr_word_pair in ("Ocak Pazartesi", "İstanbul Ankara"):
+        assert is_stopword_or_company_like_person(tr_word_pair, profile=generic) is False
+        assert is_stopword_or_company_like_person(tr_word_pair) is True
+
+    labeled_generic = extract_labeled_person_spans("Sayın Ocak Pazartesi", profile=generic)
+    assert [s[2] for s in labeled_generic] == ["Ocak Pazartesi"]
+    assert extract_labeled_person_spans("Sayın Ocak Pazartesi") == []
+
+
+def test_tr_muhasebe_dot_chained_and_truncated_legal_suffixes() -> None:
+    tr_prof = load_profile("tr-muhasebe")
+    cases = [
+        "ORNEK İNŞ.NAK.TAAH.SAN.VE.TİC.LTD.ŞTİ.",
+        "DENEME A.B.C.D.E.F.LTD ŞTİ",
+        "YILDIZ EV GEREÇLERİ LİMİTED Şİ",
+        "KUZEY PETROL DIŞ TİCARET LİMİT",
+    ]
+    for sample in cases:
+        assert has_company_legal_suffix(sample, profile=tr_prof) is True
+        spans = extract_company_spans(sample, profile=tr_prof)
+        assert len(spans) == 1, f"Expected 1 span for {sample!r}, got {spans!r}"
+        assert spans[0][2] == sample

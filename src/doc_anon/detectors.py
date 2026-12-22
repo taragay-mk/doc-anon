@@ -326,7 +326,7 @@ def detect_sensitive_spans(
     # 3. Automatic company title extractor
     if det.detect_companies:
         _add_entity_matches(
-            extract_company_spans(text),
+            extract_company_spans(text, profile=active_profile),
             "FIRMA",
             whitelist_folded,
             occupied,
@@ -339,11 +339,11 @@ def detect_sensitive_spans(
         ner_terms: list[tuple[str, str, str]] = []
         for comp in rules.ner_companies:
             c_clean = comp.strip()
-            if c_clean and not is_non_entity_company(c_clean):
+            if c_clean and not is_non_entity_company(c_clean, profile=active_profile):
                 ner_terms.append(("FIRMA", c_clean, ""))
         for person in rules.ner_persons:
             p_clean = person.strip()
-            if p_clean and not is_stopword_or_company_like_person(p_clean):
+            if p_clean and not is_stopword_or_company_like_person(p_clean, profile=active_profile):
                 ner_terms.append(("KISI", p_clean, ""))
         ner_terms.sort(key=lambda item: (-len(item[1]), item[0], item[1]))
         _add_term_list_matches(
@@ -367,10 +367,14 @@ def detect_sensitive_spans(
                 if (
                     len(t_clean) >= 4
                     and (" " in t_clean or len(t_clean) >= 6)
-                    and not is_stopword_or_company_like_person(t_clean)
+                    and not is_stopword_or_company_like_person(t_clean, profile=active_profile)
                 ):
                     known_terms.append(("KISI", t_clean, alias))
-            elif cat == "FIRMA" and len(t_clean) >= 5 and not is_non_entity_company(t_clean):
+            elif (
+                cat == "FIRMA"
+                and len(t_clean) >= 5
+                and not is_non_entity_company(t_clean, profile=active_profile)
+            ):
                 known_terms.append(("FIRMA", t_clean, alias))
         if known_terms:
             known_terms.sort(key=lambda item: (-len(item[1]), item[0], item[1]))
@@ -389,7 +393,7 @@ def detect_sensitive_spans(
     # 5. Automatic person name extractor (labeled first, aggressive mode opt-in)
     if det.detect_persons:
         _add_entity_matches(
-            extract_labeled_person_spans(text),
+            extract_labeled_person_spans(text, profile=active_profile),
             "KISI",
             whitelist_folded,
             occupied,
@@ -398,7 +402,7 @@ def detect_sensitive_spans(
         )
         if rules.aggressive_names:
             _add_entity_matches(
-                extract_aggressive_person_spans(text),
+                extract_aggressive_person_spans(text, profile=active_profile),
                 "KISI",
                 whitelist_folded,
                 occupied,

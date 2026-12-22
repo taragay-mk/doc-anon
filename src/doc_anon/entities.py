@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from functools import lru_cache
 
 from .config import ProfileConfig, load_profile
 from .mapper import normalize_whitespace, tr_ascii_fold
@@ -13,53 +14,17 @@ _TR_UPPER = "A-ZÇĞİÖŞÜÂÎÛ"
 _TR_LOWER = "a-zçğıöşüâîû"
 _TR_LETTER = f"{_TR_UPPER}{_TR_LOWER}"
 
-# Full + truncated legal suffix matcher (dot-chained and uppercase dotless handled separately)
-_LEGAL_SUFFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:"
-    r"organize\s+sanayi\s+bolge\s+mudurlugu"
-    r"|organize\s+sanayi\s+bolgesi"
-    r"|bolge\s+mudurlugu"
-    r"|anonim\s+sirketi"
-    r"|limited\s+sirketi"
-    r"|kollektif\s+sirketi"
-    r"|komandit\s+sirketi"
-    r"|san\.?\s*ve\.?\s*tic\.?\s*a\.\s*s\.?"
-    r"|tic\.?\s*ve\.?\s*san\.?\s*a\.\s*s\.?"
-    r"|san\.?\s*ve\.?\s*tic\.?\s*ltd\.?\s*sti\.?"
-    r"|tic\.?\s*ve\.?\s*san\.?\s*ltd\.?\s*sti\.?"
-    r"|san\.?\s*tic\.?\s*a\.\s*s\.?"
-    r"|san\.?\s*tic\.?\s*ltd\.?\s*sti\.?"
-    r"|dis\s+tic\.?\s*a\.\s*s\.?"
-    r"|dis\s+tic\.?\s*ltd\.?\s*sti\.?"
-    r"|san\.?\s*ve\.?\s*tic\.?"
-    r"|tic\.?\s*ve\.?\s*san\.?"
-    r"|dis\s+tic\.?"
-    r"|koll\.?\s*sti\.?"
-    r"|kom\.?\s*sti\.?"
-    r"|ltd\.?\s*sti\.?"
-    r"|ltd\.\s*s\.?"
-    r"|a\.\s*s\.?"
-    r"|o\.\s*s\.\s*b\.?"
-    r"|koop\.?"
-    r"|kooperatifi"
-    r"|holding"
-    r"|a\.\s*g\."
-    r"|gmbh"
-    r"|d\.?o\.?o\.?e\.?l\.?"
-    r"|d\.?o\.?o\.?"
-    r"|l\.?l\.?c\.?"
-    r"|inc\.?"
-    r"|corp\.?"
-    r"|limited\s+s(?:i(?:r(?:k(?:e(?:t)?)?)?)?)?"
-    r"|anonim\s+s(?:i(?:r(?:k(?:e(?:t)?)?)?)?)?"
-    r"|limit(?:e(?:d)?)?"
-    r"|ltd\.?\s*st"
-    r")(?=$|[\s,;:|)\]/\-…\u2026]|\.(?:\s|$|[…\u2026]))",
-    re.IGNORECASE,
-)
-_UPPER_DOTLESS_SUFFIX_RE = re.compile(
-    r"(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])(?:AŞ|AS|OSB)(?=$|[\s,;:|)\]/\-]|\.(?:\s|$))"
-)
+
+@lru_cache(maxsize=8)
+def _compile_legal_suffix_re(pattern: str) -> re.Pattern[str] | None:
+    return re.compile(pattern, re.IGNORECASE) if pattern else None
+
+
+@lru_cache(maxsize=8)
+def _compile_upper_dotless_re(pattern: str) -> re.Pattern[str] | None:
+    return re.compile(pattern) if pattern else None
+
+
 _PS_UTTS_PREFIX_RE = re.compile(
     r"^(?:UTTS\s+)?(?:PS|MF|SF|AF|YF)\s+\d+\s+\d{2}[./]\d{2}(?:[./]\d{2,4})?\s+",
     re.IGNORECASE,
@@ -319,147 +284,6 @@ _COMPANY_ONLY_TOKENS = _TERMINAL_LEGAL_TOKENS | frozenset(
         "mudurlugu",
     }
 )
-_GEO_MONTH_DAY_WORDS = frozenset(
-    {
-        # Months & days
-        "ocak",
-        "subat",
-        "mart",
-        "nisan",
-        "mayis",
-        "haziran",
-        "temmuz",
-        "agustos",
-        "eylul",
-        "ekim",
-        "kasim",
-        "aralik",
-        "pazartesi",
-        "sali",
-        "carsamba",
-        "persembe",
-        "cuma",
-        "cumartesi",
-        "pazar",
-        # Major cities & countries (common surnames like Aydın/Denizli intentionally omitted)
-        "istanbul",
-        "ankara",
-        "izmir",
-        "bursa",
-        "antalya",
-        "adana",
-        "konya",
-        "gaziantep",
-        "kocaeli",
-        "mersin",
-        "kayseri",
-        "eskisehir",
-        "diyarbakir",
-        "samsun",
-        "trabzon",
-        "turkiye",
-        "cumhuriyeti",
-        "hazine",
-        "maliye",
-        "bakanligi",
-        "makedonya",
-        "almanya",
-        "ingiltere",
-        "hollanda",
-        "fransa",
-        "italya",
-        "ispanya",
-        "abd",
-        "rusya",
-        "cin",
-        "avrupa",
-        "asya",
-        "amerika",
-        "uskup",
-        "skopje",
-        "berlin",
-        "londra",
-        "paris",
-        "amsterdam",
-        "korunmalidir",
-        "komsu",
-        "satir",
-        "gizli",
-        "mali",
-        "yeni",
-        "eski",
-        "vergi",
-        "dairesi",
-        "daire",
-        "plani",
-        "kodu",
-        "adi",
-        "soyadi",
-        "tarihi",
-        "turu",
-        "numarasi",
-        "numara",
-        "yevmiye",
-        "fisi",
-        "cari",
-        "hesap",
-        "belge",
-        "fatura",
-        "odeme",
-        "duzenleme",
-        "devreden",
-        "odenecek",
-        "indirilecek",
-        "hesaplanan",
-        "gelir",
-        "tablosu",
-        "bilanco",
-        "mizan",
-        "muavin",
-        "luca",
-        "kdv",
-        "matrah",
-        "matrahi",
-        "borc",
-        "alacak",
-        "bakiye",
-        "toplam",
-        "genel",
-        "ara",
-        "no",
-        "sayfa",
-        "rapor",
-        "raporu",
-        "liste",
-        "ozet",
-        "yetkili",
-        "ilgili",
-        "sayin",
-        "mudur",
-        "yonetici",
-        "duzenleyen",
-        "hazirlayan",
-        "onaylayan",
-        "kontrol",
-        "gonderen",
-        "imza",
-        "smmm",
-        "ymm",
-        "musavir",
-        "muhasebe",
-        "iban",
-        "mersis",
-        "vkn",
-        "tckn",
-        "gib",
-        "hgs",
-        "yukleme",
-        "kaydi",
-        "su",
-        "elektrik",
-        "dogalgaz",
-    }
-)
 _PERSON_LABEL_RE = re.compile(
     r"(?<![A-Za-z0-9ÇĞİÖŞÜçğıöşü])("
     r"ad[ıi]\s+soyad[ıi]|ad\s+soyad|yetkili\s+ki[şs]i|ilgili\s+ki[şs]i|hesap\s+sahibi"
@@ -539,14 +363,19 @@ def strip_doc_prefix(text: str) -> str:
     return cur
 
 
-def has_company_legal_suffix(text: str) -> bool:
-    """Return True if ``text`` contains an explicit or truncated Turkish/intl legal suffix."""
+def has_company_legal_suffix(text: str, profile: ProfileConfig | None = None) -> bool:
+    """Return True if ``text`` contains an explicit or truncated legal suffix from ``profile``."""
     cleaned = normalize_whitespace(text)
     if not cleaned:
         return False
-    return bool(
-        _LEGAL_SUFFIX_RE.search(tr_ascii_fold(cleaned)) or _UPPER_DOTLESS_SUFFIX_RE.search(cleaned)
-    )
+    prof = _resolve_profile(profile)
+    suffix_re = _compile_legal_suffix_re(prof.legal_suffix_regex)
+    upper_re = _compile_upper_dotless_re(prof.upper_dotless_suffix_regex)
+    if suffix_re is None and upper_re is None:
+        return False
+    if suffix_re is not None and suffix_re.search(tr_ascii_fold(cleaned)):
+        return True
+    return bool(upper_re is not None and upper_re.search(cleaned))
 
 
 def is_structural_non_entity(text: str, profile: ProfileConfig | None = None) -> bool:
@@ -554,11 +383,11 @@ def is_structural_non_entity(text: str, profile: ProfileConfig | None = None) ->
     cleaned = normalize_whitespace(text)
     if not cleaned or len(cleaned) < 2:
         return True
-    if has_company_legal_suffix(cleaned):
+    prof = _resolve_profile(profile)
+    if has_company_legal_suffix(cleaned, prof):
         return False
     if _BULLET_START_RE.match(cleaned) or any(ch in cleaned for ch in (">", "<", "%", "=")):
         return True
-    prof = _resolve_profile(profile)
     folded_raw = tr_ascii_fold(cleaned)
     if prof.account_category_regex and re.match(
         prof.account_category_regex, folded_raw, re.IGNORECASE
@@ -591,9 +420,10 @@ def is_non_entity_company(text: str, profile: ProfileConfig | None = None) -> bo
     cleaned = normalize_whitespace(text)
     if not cleaned or len(cleaned) < 2 or re.fullmatch(r"[\d.,/\-–—\s%]+", cleaned):
         return True
-    if has_company_legal_suffix(cleaned):
+    prof = _resolve_profile(profile)
+    if has_company_legal_suffix(cleaned, prof):
         return False
-    if is_structural_non_entity(cleaned, profile):
+    if is_structural_non_entity(cleaned, prof):
         return True
     if len(cleaned.split()) == 1 and "_" in cleaned:
         return True
@@ -619,7 +449,7 @@ def is_stopword_or_company_like_person(text: str, profile: ProfileConfig | None 
     words = _fold_words(" ".join(tokens))
     if " ".join(words) in header_phrases:
         return True
-    stop_words = _GEO_MONTH_DAY_WORDS | header_tokens | _COMPANY_ONLY_TOKENS
+    stop_words = prof.geo_month_day_words | header_tokens | _COMPANY_ONLY_TOKENS
     return any(w in stop_words for w in words)
 
 
@@ -733,15 +563,25 @@ def extract_company_spans(
     """Detect Turkish & international company names (dot-chained, truncated, 2-line wrapped)."""
     if not text:
         return []
+    prof = _resolve_profile(profile)
+    suffix_re = _compile_legal_suffix_re(prof.legal_suffix_regex)
+    upper_re = _compile_upper_dotless_re(prof.upper_dotless_suffix_regex)
+    if suffix_re is None and upper_re is None:
+        return []
     folded, spans = _fold_preserving_length(text)
     if not folded:
         return []
 
-    suffix_spans: list[tuple[int, int]] = [m.span() for m in _LEGAL_SUFFIX_RE.finditer(folded)]
-    for um in _UPPER_DOTLESS_SUFFIX_RE.finditer(text):
-        f_pos = [idx for idx, (os_, oe) in enumerate(spans) if oe > um.start() and os_ < um.end()]
-        if f_pos and not any(f_pos[0] < se and f_pos[-1] + 1 > ss for ss, se in suffix_spans):
-            suffix_spans.append((f_pos[0], f_pos[-1] + 1))
+    suffix_spans: list[tuple[int, int]] = (
+        [m.span() for m in suffix_re.finditer(folded)] if suffix_re is not None else []
+    )
+    if upper_re is not None:
+        for um in upper_re.finditer(text):
+            f_pos = [
+                idx for idx, (os_, oe) in enumerate(spans) if oe > um.start() and os_ < um.end()
+            ]
+            if f_pos and not any(f_pos[0] < se and f_pos[-1] + 1 > ss for ss, se in suffix_spans):
+                suffix_spans.append((f_pos[0], f_pos[-1] + 1))
     if not suffix_spans:
         return []
 
@@ -787,7 +627,8 @@ def extract_company_spans(
                     break
                 tok_low = tr_ascii_fold(tm.group(0).strip(".,;:|()[]{}"))
                 is_heading = (
-                    tok_low in _GEO_MONTH_DAY_WORDS and tok_low not in _COMPANY_CONTINUATION_TAIL
+                    tok_low in prof.geo_month_day_words
+                    and tok_low not in _COMPANY_CONTINUATION_TAIL
                 )
                 if (
                     tok_low in _TERMINAL_LEGAL_TOKENS
@@ -861,7 +702,7 @@ def extract_company_spans(
         span_text = text[body_start:suf_orig_end]
         if _is_plausible_company_body(
             text[body_start:suf_orig_start]
-        ) and not is_non_entity_company(span_text, profile):
+        ) and not is_non_entity_company(span_text, prof):
             results.append((body_start, suf_orig_end, span_text))
 
     return _dedupe_longest(results)
@@ -872,6 +713,7 @@ def _collect_name_tokens_after(
     start_pos: int,
     profile: ProfileConfig | None,
 ) -> tuple[int, int, str] | None:
+    prof = _resolve_profile(profile)
     nl = text.find("\n", start_pos)
     line = text[start_pos:] if nl == -1 else text[start_pos:nl]
     if delim := re.search(r"[;|/\t<>@=:]", line):
@@ -889,7 +731,7 @@ def _collect_name_tokens_after(
             return None
         if not _NAME_WORD_ANY_RE.match(cleaned):
             break
-        if tr_ascii_fold(cleaned.rstrip(".")) in _GEO_MONTH_DAY_WORDS:
+        if tr_ascii_fold(cleaned.rstrip(".")) in prof.geo_month_day_words:
             break
         picked.append(tm)
         if raw.endswith((",", ";", ")")) or (raw.endswith(".") and len(cleaned.rstrip(".")) > 1):
@@ -903,7 +745,7 @@ def _collect_name_tokens_after(
     while e > s and text[e - 1] in " ,.;:()[]{}\"'«»“”":
         e -= 1
     cand = text[s:e]
-    return (s, e, cand) if is_valid_person_candidate(cand, profile=profile) else None
+    return (s, e, cand) if is_valid_person_candidate(cand, profile=prof) else None
 
 
 def extract_labeled_person_spans(
@@ -930,7 +772,7 @@ def extract_aggressive_person_spans(
         return []
     prof = _resolve_profile(profile)
     _, header_tokens = _profile_header_sets(prof)
-    stop_tokens = _GEO_MONTH_DAY_WORDS | header_tokens | _COMPANY_ONLY_TOKENS
+    stop_tokens = prof.geo_month_day_words | header_tokens | _COMPANY_ONLY_TOKENS
     found: list[tuple[int, int, str]] = []
     offset = 0
     for line in text.splitlines(keepends=True):
