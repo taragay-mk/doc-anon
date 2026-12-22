@@ -263,7 +263,7 @@ def is_valid_table_party_name(
     folded = normalize_whitespace(tr_ascii_fold(cleaned))
     if folded in whitelist_folded or _PUNCT_CLEAN_RE.sub(" ", folded).strip() in _NON_NAME_VALUES:
         return False
-    if not has_company_legal_suffix(cleaned):
+    if not has_company_legal_suffix(cleaned, profile):
         if _PUNCT_CLEAN_RE.sub(" ", folded).strip() in _METADATA_LABEL_STOPWORDS:
             return False
         if ":" in cleaned:
@@ -343,7 +343,7 @@ def extract_table_party_entities(
         if not is_valid_table_party_name(cleaned, whitelist_folded, profile=profile):
             return
         folded = tr_ascii_fold(cleaned)
-        if id_kind == "VKN" or has_company_legal_suffix(cleaned):
+        if id_kind == "VKN" or has_company_legal_suffix(cleaned, profile):
             if folded not in seen_c:
                 seen_c.add(folded)
                 companies.append(cleaned)
@@ -423,7 +423,7 @@ def _matches_bucket_tag(text: str, profile: ProfileConfig) -> bool:
 
 
 def _has_sector_hint(name: str, profile: ProfileConfig) -> bool:
-    if has_company_legal_suffix(name):
+    if has_company_legal_suffix(name, profile):
         return True
     hints = {tr_ascii_fold(h) for h in profile.sector_hints}
     tokens = [w for w in re.split(r"[\s.,;:|/\-()]+", tr_ascii_fold(name)) if w]
@@ -541,7 +541,7 @@ def _is_ambiguous_short_body(text: str, profile: ProfileConfig) -> bool:
         or any(ch.isdigit() for ch in cleaned)
         or is_structural_non_entity(cleaned, profile)
         or is_valid_tr_plate(cleaned, profile.plate_false_positive_codes)
-        or has_company_legal_suffix(cleaned)
+        or has_company_legal_suffix(cleaned, profile)
     ):
         return False
     words = [w.strip(".,;:|()[]{}\"'") for w in cleaned.split() if w.strip(".,;:|()[]{}\"'")]

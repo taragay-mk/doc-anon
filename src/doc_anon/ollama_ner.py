@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 
-from .config import AnonRules
+from .config import AnonRules, ProfileConfig
 from .entities import is_non_entity_company, is_stopword_or_company_like_person
 from .mapper import normalize_key, normalize_whitespace, tr_casefold
 from .models import Candidate
@@ -191,6 +191,7 @@ def classify_ambiguous_bodies(
     *,
     timeout: float = DEFAULT_OLLAMA_TIMEOUT,
     whitelist: Sequence[str] = (),
+    profile: ProfileConfig | None = None,
 ) -> tuple[list[Candidate], list[str]]:
     """Classify only ambiguous short voucher bodies via local Ollama (``KISI``/``FIRMA``/``NONE``).
 
@@ -254,9 +255,9 @@ def classify_ambiguous_bodies(
             original = allowed_by_folded.get(folded)
             if original is None:
                 continue
-            if label == "KISI" and is_stopword_or_company_like_person(original):
+            if label == "KISI" and is_stopword_or_company_like_person(original, profile=profile):
                 continue
-            if label == "FIRMA" and is_non_entity_company(original):
+            if label == "FIRMA" and is_non_entity_company(original, profile=profile):
                 continue
             key = (label, normalize_key(label, original))
             if key not in seen_keys:
@@ -281,6 +282,8 @@ def apply_ambiguous_ollama_candidates(
     timeout: float,
     source_overrides: dict[str, str],
     warnings: list[str],
+    *,
+    profile: ProfileConfig | None = None,
 ) -> AnonRules:
     """Classify ambiguous short bodies via Ollama and merge discovered entities into ``rules``."""
     if not model or not ambiguous:
@@ -291,6 +294,7 @@ def apply_ambiguous_ollama_candidates(
         url,
         timeout=timeout,
         whitelist=rules.whitelist,
+        profile=profile,
     )
     warnings.extend(ner_warnings)
     o_comps = [c.text for c in ollama_cands if c.kind == "FIRMA"]

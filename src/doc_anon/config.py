@@ -39,8 +39,11 @@ class ProfileConfig:
     warning_keywords: frozenset[str] = frozenset()
     sector_hints: frozenset[str] = frozenset()
     plate_false_positive_codes: frozenset[str] = frozenset()
+    geo_month_day_words: frozenset[str] = frozenset()
     legal_suffixes_full: tuple[str, ...] = ()
     legal_suffixes_truncated: tuple[str, ...] = ()
+    legal_suffix_regex: str = ""
+    upper_dotless_suffix_regex: str = ""
     optional_institutions: tuple[str, ...] = ()
 
 
@@ -108,8 +111,11 @@ def load_profile(name: str = "tr-muhasebe") -> ProfileConfig:
         plate_false_positive_codes=_load_str_frozenset(
             stop_sec.get("plate_false_positive_codes"), uppercase=True
         ),
+        geo_month_day_words=_load_str_frozenset(stop_sec.get("geo_month_day_words")),
         legal_suffixes_full=_load_str_tuple(legal_sec.get("full")),
         legal_suffixes_truncated=_load_str_tuple(legal_sec.get("truncated")),
+        legal_suffix_regex=str(legal_sec.get("regex", "")),
+        upper_dotless_suffix_regex=str(legal_sec.get("upper_dotless_regex", "")),
         optional_institutions=_load_str_tuple(inst_sec.get("names")),
     )
 
