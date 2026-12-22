@@ -11,8 +11,10 @@ from doc_anon.entities import (
     has_company_legal_suffix,
     is_non_entity_company,
     is_stopword_or_company_like_person,
+    strip_doc_prefix,
 )
 from doc_anon.mapper import AnonMapper
+from doc_anon.xlsx_anon import _is_person_label_cell
 
 
 def test_extracts_turkish_and_international_companies_without_rules() -> None:
@@ -239,9 +241,22 @@ def test_generic_profile_does_not_trigger_tr_legal_suffixes_or_geo_stopwords() -
         assert is_stopword_or_company_like_person(tr_word_pair, profile=generic) is False
         assert is_stopword_or_company_like_person(tr_word_pair) is True
 
-    labeled_generic = extract_labeled_person_spans("Sayın Ocak Pazartesi", profile=generic)
-    assert [s[2] for s in labeled_generic] == ["Ocak Pazartesi"]
-    assert extract_labeled_person_spans("Sayın Ocak Pazartesi") == []
+    # Under generic, person_label_regex is empty so labeled extraction is disabled
+    assert extract_labeled_person_spans("Sayın Deniz Yılmaz", profile=generic) == []
+    assert [s[2] for s in extract_labeled_person_spans("Sayın Deniz Yılmaz")] == ["Deniz Yılmaz"]
+
+    # Under generic, ps_utts_prefix_regex is empty so PS/UTTS voucher prefixes are not stripped
+    ps_line = "PS 96 03/11 ORNEK A.Ş."
+    assert strip_doc_prefix(ps_line, profile=generic) == ps_line
+    assert strip_doc_prefix(ps_line) == "ORNEK A.Ş."
+
+    # Under generic, company_only_tokens / terminal_legal_tokens are empty
+    assert is_stopword_or_company_like_person("Anadolu Holding", profile=generic) is False
+    assert is_stopword_or_company_like_person("Anadolu Holding") is True
+
+    # Under generic, xlsx_person_adjacent_labels is empty
+    assert _is_person_label_cell("Adı Soyadı:", generic) is False
+    assert _is_person_label_cell("Adı Soyadı:", load_profile("tr-muhasebe")) is True
 
 
 def test_tr_muhasebe_dot_chained_and_truncated_legal_suffixes() -> None:
@@ -257,3 +272,15 @@ def test_tr_muhasebe_dot_chained_and_truncated_legal_suffixes() -> None:
         spans = extract_company_spans(sample, profile=tr_prof)
         assert len(spans) == 1, f"Expected 1 span for {sample!r}, got {spans!r}"
         assert spans[0][2] == sample
+
+
+def test_tr_muhasebe_person_labels_ps_utts_and_xlsx_adjacent_labels() -> None:
+    tr_prof = load_profile("tr-muhasebe")
+    assert [
+        s[2] for s in extract_labeled_person_spans("Yetkili: DENİZ YILMAZ", profile=tr_prof)
+    ] == ["DENİZ YILMAZ"]
+    assert strip_doc_prefix("UTTS PS 18 05/11 ORNEK A.Ş.", profile=tr_prof) == "ORNEK A.Ş."
+    assert strip_doc_prefix("PS 42 12/11 YILDIZ ŞEKERLEME", profile=tr_prof) == "YILDIZ ŞEKERLEME"
+    assert _is_person_label_cell("Yetkili Kişi:", tr_prof) is True
+    assert _is_person_label_cell("SMMM", tr_prof) is True
+    assert _is_person_label_cell("Toplam", tr_prof) is False
