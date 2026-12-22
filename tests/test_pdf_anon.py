@@ -198,6 +198,95 @@ def test_pdf_donem_metadata_beside_vkn_not_tagged_as_party(tmp_path: Path) -> No
         check.close()
 
 
+def test_pdf_narrow_box_inserts_without_overflow_warning(tmp_path: Path) -> None:
+    src = tmp_path / "narrow_box.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=200)
+    page.insert_text((20, 40), f"{VALID_VKN}  ORNEK TIC. A.S.", fontsize=7, fontname="helv")
+    doc.save(str(src))
+    doc.close()
+
+    out = tmp_path / "narrow_box_anon.pdf"
+    result = anonymize_pdf(src, out, AnonRules(), AnonMapper())
+    assert result.counts["VKN"] == 1
+    assert result.counts["FIRMA"] == 1
+    assert all("kutuya sığmadı" not in w for w in result.warnings)
+
+    check = pymupdf.open(str(out))
+    try:
+        txt = check[0].get_text("text")
+        assert VALID_VKN not in txt
+        assert "ORNEK" not in txt
+        assert "VKN_01" in txt
+        assert "FIRMA_01" in txt
+    finally:
+        check.close()
+
+
+def test_pdf_table_headers_preserved_even_with_aggressive_names(tmp_path: Path) -> None:
+    src = tmp_path / "headers_protected.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=620, height=400)
+    font_path = "/usr/share/fonts/TTF/DejaVuSans.ttf"
+    use_ttf = Path(font_path).is_file()
+    fk = {"fontname": "tr", "fontfile": font_path} if use_ttf else {"fontname": "helv"}
+
+    col_x = [30, 150, 320, 440, 580]
+    row_y = [60, 88, 116, 144]
+    for y in row_y:
+        page.draw_line((col_x[0], y), (col_x[-1], y), color=(0, 0, 0), width=1)
+    for x in col_x:
+        page.draw_line((x, row_y[0]), (x, row_y[-1]), color=(0, 0, 0), width=1)
+
+    headers = [
+        "TCKN",
+        "İstisna Açıklaması" if use_ttf else "Istisna Aciklamasi",
+        "Kalem",
+        "Tutar (TL)",
+    ]
+    row1 = [VALID_TCKN, "DENİZ YILMAZ" if use_ttf else "DENIZ YILMAZ", "Hizmet", "1.000,00"]
+    row2 = [
+        "",
+        "ORNEK METAL A.Ş." if use_ttf else "ORNEK METAL A.S.",
+        "Malzeme",
+        "2.500,00",
+    ]
+    for r_idx, row_vals in enumerate((headers, row1, row2)):
+        y_text = row_y[r_idx] + 18
+        for c_idx, val in enumerate(row_vals):
+            if val:
+                page.insert_text((col_x[c_idx] + 6, y_text), val, fontsize=9, **fk)
+    doc.save(str(src))
+    doc.close()
+
+    out = tmp_path / "headers_protected_anon.pdf"
+    result = anonymize_pdf(
+        src,
+        out,
+        AnonRules(aggressive_names=True),
+        AnonMapper(),
+    )
+    assert result.counts["TCKN"] == 1
+    assert result.counts["KISI"] == 1
+    assert result.counts["FIRMA"] == 1
+
+    check = pymupdf.open(str(out))
+    try:
+        txt = check[0].get_text("text")
+        expected_hdr = "İstisna Açıklaması" if use_ttf else "Istisna Aciklamasi"
+        assert expected_hdr in txt
+        assert "Kalem" in txt
+        assert "Tutar (TL)" in txt
+        assert VALID_TCKN not in txt
+        assert "DENİZ YILMAZ" not in txt and "DENIZ YILMAZ" not in txt
+        assert "ORNEK METAL" not in txt
+        assert "TCKN_01" in txt
+        assert "KISI_01" in txt
+        assert "FIRMA_01" in txt
+    finally:
+        check.close()
+
+
 def test_pdf_low_text_emits_ocr_warning(tmp_path: Path) -> None:
     src = tmp_path / "scan.pdf"
     doc = pymupdf.open()

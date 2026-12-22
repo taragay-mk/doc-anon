@@ -11,12 +11,27 @@ import openpyxl
 from openpyxl.comments import Comment
 from openpyxl.worksheet.worksheet import Worksheet
 
-from .config import AnonRules
+from .config import AnonRules, ProfileConfig, load_profile
 from .detectors import detect_sensitive_spans
 from .entities import XLSX_PERSON_ADJACENT_LABELS, is_valid_person_candidate
-from .mapper import AnonMapper, AnonResult, EntityPreview, normalize_whitespace, tr_ascii_fold
-from .ollama_ner import DEFAULT_OLLAMA_TIMEOUT, DEFAULT_OLLAMA_URL, extract_ner_entities
-from .table_context import extract_id_from_value, extract_table_party_entities
+from .mapper import (
+    AnonMapper,
+    AnonResult,
+    EntityPreview,
+    normalize_whitespace,
+    record_preview,
+    tr_ascii_fold,
+)
+from .ollama_ner import (
+    DEFAULT_OLLAMA_TIMEOUT,
+    DEFAULT_OLLAMA_URL,
+    apply_ambiguous_ollama_candidates,
+)
+from .table_context import (
+    extract_id_from_value,
+    extract_segmented_party_entities,
+    extract_table_party_entities,
+)
 
 _FORBIDDEN_SHEET_CHARS_RE = re.compile(r"[\\/*?:\[\]]+")
 _QUOTED_FORMAT_RE = re.compile(r'"[^"]*"|\[[^\]]*\]|\\.')
@@ -25,9 +40,7 @@ _EXCEL_MAX_SHEET_LEN = 31
 
 
 def _sanitize_sheet_title(title: str, used_titles: set[str]) -> str:
-    cleaned = _FORBIDDEN_SHEET_CHARS_RE.sub("_", title).strip(" '")
-    if not cleaned:
-        cleaned = "Sheet"
+    cleaned = _FORBIDDEN_SHEET_CHARS_RE.sub("_", title).strip(" '") or "Sheet"
     base = cleaned[:_EXCEL_MAX_SHEET_LEN]
     candidate = base
     counter = 2
@@ -40,16 +53,14 @@ def _sanitize_sheet_title(title: str, used_titles: set[str]) -> str:
 
 
 def _is_date_or_percent_format(number_format: str | None) -> bool:
-    if not number_format or number_format == "General" or number_format == "@":
+    if not number_format or number_format in ("General", "@"):
         return False
     stripped = _QUOTED_FORMAT_RE.sub("", number_format)
     return "%" in stripped or bool(_DATE_TOKEN_RE.search(stripped))
 
 
 def _should_scale_cell(value: object, number_format: str | None) -> bool:
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+    if isinstance(value, (bool, dt.datetime, dt.date, dt.time)):
         return False
     if not isinstance(value, (int, float, Decimal)):
         return False
@@ -82,34 +93,18 @@ def _rewrite_sheet_refs(formula: str, rename_map: dict[str, str]) -> str:
     return result
 
 
-def _record_preview(
-    preview_map: dict[tuple[str, str], tuple[str, int]],
-    category: str,
-    raw_text: str,
-    alias: str,
-) -> None:
-    """Merge preview rows that resolve to the same ``(category, alias)`` key."""
-    display = normalize_whitespace(raw_text)
-    key = (category, alias)
-    if key in preview_map:
-        existing_display, count = preview_map[key]
-        best_display = display if len(display) > len(existing_display) else existing_display
-        preview_map[key] = (best_display, count + 1)
-    else:
-        preview_map[key] = (display, 1)
-
-
 def _anonymize_with_preview(
     text: str,
     rules: AnonRules,
     mapper: AnonMapper,
     counts: dict[str, int],
-    preview_map: dict[tuple[str, str], tuple[str, int]],
+    preview_map: dict[tuple[str, str], tuple[str, int, str]],
+    profile: ProfileConfig,
+    source_overrides: dict[str, str],
 ) -> str:
-    spans = detect_sensitive_spans(text, rules)
+    spans = detect_sensitive_spans(text, rules, mapper=mapper, profile=profile)
     if not spans:
         return text
-
     parts: list[str] = []
     cursor = 0
     for span in spans:
@@ -117,7 +112,8 @@ def _anonymize_with_preview(
         alias = mapper.get_or_create(span.category, span.text, span.explicit_alias)
         parts.append(alias)
         counts[span.category] = counts.get(span.category, 0) + 1
-        _record_preview(preview_map, span.category, span.text, alias)
+        src = source_overrides.get(normalize_whitespace(span.text).casefold(), span.source)
+        record_preview(preview_map, span.category, span.text, alias, src)
         cursor = span.end
     parts.append(text[cursor:])
     return "".join(parts)
@@ -128,26 +124,29 @@ def _anonymize_header_footer(
     rules: AnonRules,
     mapper: AnonMapper,
     counts: dict[str, int],
-    preview_map: dict[tuple[str, str], tuple[str, int]],
+    preview_map: dict[tuple[str, str], tuple[str, int, str]],
+    profile: ProfileConfig,
+    source_overrides: dict[str, str],
     *,
     dry_run: bool,
 ) -> None:
-    hf_attrs = (
+    for attr in (
         "oddHeader",
         "oddFooter",
         "evenHeader",
         "evenFooter",
         "firstHeader",
         "firstFooter",
-    )
-    for attr in hf_attrs:
+    ):
         section = getattr(ws, attr, None)
         if section is None:
             continue
         for side in ("left", "center", "right"):
             part = getattr(section, side, None)
             if part is not None and isinstance(part.text, str) and part.text:
-                new_text = _anonymize_with_preview(part.text, rules, mapper, counts, preview_map)
+                new_text = _anonymize_with_preview(
+                    part.text, rules, mapper, counts, preview_map, profile, source_overrides
+                )
                 if not dry_run and new_text != part.text:
                     part.text = new_text
 
@@ -169,15 +168,35 @@ def _is_person_label_cell(val: object) -> bool:
     return cleaned in XLSX_PERSON_ADJACENT_LABELS
 
 
-def _collect_workbook_table_entities(
+def _collect_workbook_context(
     wb: openpyxl.Workbook,
     rules: AnonRules,
-) -> tuple[list[str], list[str]]:
-    """Pass 1: discover VKN/TCKN-anchored company and person names across all sheets."""
+    mapper: AnonMapper,
+    profile: ProfileConfig,
+) -> tuple[list[str], list[str], list[str], dict[str, str]]:
+    """Pass 1: gather VKN/TCKN anchors, segmented parties, and ambiguous short bodies."""
     all_companies: list[str] = []
     all_persons: list[str] = []
+    ambiguous: list[str] = []
     seen_c: set[str] = set()
     seen_p: set[str] = set()
+    seen_amb: set[str] = set()
+    source_overrides: dict[str, str] = {}
+    sheet_data: list[tuple[list[list[object]], list[list[str | None]]]] = []
+
+    def _merge(companies: list[str], persons: list[str], src_tag: str = "") -> None:
+        for c in companies:
+            if c not in seen_c:
+                seen_c.add(c)
+                all_companies.append(c)
+            if src_tag:
+                source_overrides.setdefault(normalize_whitespace(c).casefold(), src_tag)
+        for p in persons:
+            if p not in seen_p:
+                seen_p.add(p)
+                all_persons.append(p)
+            if src_tag:
+                source_overrides.setdefault(normalize_whitespace(p).casefold(), src_tag)
 
     for ws in wb.worksheets:
         row_cells = list(ws.iter_rows())
@@ -185,42 +204,34 @@ def _collect_workbook_table_entities(
         formats = [[cell.number_format for cell in row] for row in row_cells]
         if not rows:
             continue
+        sheet_data.append((rows, formats))
         comps, pers = extract_table_party_entities(
             rows,
             whitelist=rules.whitelist,
             number_formats=formats,
+            profile=profile,
         )
-        for c in comps:
-            if c not in seen_c:
-                seen_c.add(c)
-                all_companies.append(c)
-        for p in pers:
-            if p not in seen_p:
-                seen_p.add(p)
-                all_persons.append(p)
+        _merge(comps, pers, "table_anchor")
 
-    return all_companies, all_persons
+    for rows, formats in sheet_data:
+        seg_res = extract_segmented_party_entities(
+            rows,
+            whitelist=rules.whitelist,
+            number_formats=formats,
+            known_persons=all_persons,
+            known_companies=all_companies,
+            mapper=mapper,
+            profile=profile,
+        )
+        for cand in seg_res.candidates:
+            source_overrides.setdefault(normalize_whitespace(cand.text).casefold(), cand.source)
+        _merge(seg_res.companies, seg_res.persons)
+        for amb in seg_res.ambiguous_bodies:
+            if (key := tr_ascii_fold(amb)) not in seen_amb:
+                seen_amb.add(key)
+                ambiguous.append(amb)
 
-
-def _collect_workbook_text(wb: openpyxl.Workbook) -> str:
-    parts: list[str] = []
-    for ws in wb.worksheets:
-        parts.append(ws.title)
-        for row in ws.iter_rows():
-            for cell in row:
-                if isinstance(cell.value, str) and not cell.value.startswith("="):
-                    parts.append(cell.value)
-                if cell.comment is not None and cell.comment.text:
-                    parts.append(cell.comment.text)
-        for attr in ("oddHeader", "oddFooter", "evenHeader", "evenFooter"):
-            section = getattr(ws, attr, None)
-            if section is None:
-                continue
-            for side in ("left", "center", "right"):
-                part = getattr(section, side, None)
-                if part is not None and isinstance(part.text, str) and part.text.strip():
-                    parts.append(part.text)
-    return "\n".join(parts)
+    return all_companies, all_persons, ambiguous, source_overrides
 
 
 def _anonymize_sheet_cells(
@@ -229,8 +240,10 @@ def _anonymize_sheet_cells(
     mapper: AnonMapper,
     counts: dict[str, int],
     warnings: list[str],
-    preview_map: dict[tuple[str, str], tuple[str, int]],
+    preview_map: dict[tuple[str, str], tuple[str, int, str]],
     scale_amounts: Decimal | None,
+    profile: ProfileConfig,
+    source_overrides: dict[str, str],
     *,
     dry_run: bool,
 ) -> None:
@@ -251,31 +264,27 @@ def _anonymize_sheet_cells(
                         if (
                             isinstance(n_val, str)
                             and not n_val.startswith("=")
-                            and is_valid_person_candidate(n_val)
+                            and is_valid_person_candidate(n_val, profile=profile)
                             and normalize_whitespace(tr_ascii_fold(n_val)) not in whitelist_folded
                         ):
                             adjacent_person_coords.add(neighbor.coordinate)
 
+    formula_warning_coords: list[str] = []
     for row in ws.iter_rows():
         for cell in row:
             val = cell.value
             if isinstance(val, str):
                 if val.startswith("="):
-                    if detect_sensitive_spans(val, rules):
-                        warnings.append(
-                            f"{ws.title}!{cell.coordinate}: Formül metninde hassas ifade tespit "
-                            "edildi; formül bozulmaması için değiştirilmedi."
-                        )
+                    if detect_sensitive_spans(val, rules, mapper=mapper, profile=profile):
+                        formula_warning_coords.append(cell.coordinate)
                 else:
-                    new_val = _anonymize_with_preview(val, rules, mapper, counts, preview_map)
-                    if (
-                        new_val == val
-                        and cell.coordinate in adjacent_person_coords
-                        and not detect_sensitive_spans(val, rules)
-                    ):
+                    new_val = _anonymize_with_preview(
+                        val, rules, mapper, counts, preview_map, profile, source_overrides
+                    )
+                    if new_val == val and cell.coordinate in adjacent_person_coords:
                         alias = mapper.get_or_create("KISI", val)
                         counts["KISI"] = counts.get("KISI", 0) + 1
-                        _record_preview(preview_map, "KISI", val, alias)
+                        record_preview(preview_map, "KISI", val, alias, "table_anchor")
                         new_val = alias
                     if not dry_run and new_val != val:
                         cell.value = new_val
@@ -287,7 +296,7 @@ def _anonymize_sheet_cells(
                     if enabled:
                         alias = mapper.get_or_create(id_kind, digits)
                         counts[id_kind] = counts.get(id_kind, 0) + 1
-                        _record_preview(preview_map, id_kind, digits, alias)
+                        record_preview(preview_map, id_kind, digits, alias, "checksum")
                         if not dry_run:
                             cell.value = alias
                 elif (
@@ -300,10 +309,29 @@ def _anonymize_sheet_cells(
             if cell.comment is not None:
                 c_text = cell.comment.text or ""
                 c_author = cell.comment.author or ""
-                new_text = _anonymize_with_preview(c_text, rules, mapper, counts, preview_map)
-                new_author = _anonymize_with_preview(c_author, rules, mapper, counts, preview_map)
+                new_text = _anonymize_with_preview(
+                    c_text, rules, mapper, counts, preview_map, profile, source_overrides
+                )
+                new_author = _anonymize_with_preview(
+                    c_author, rules, mapper, counts, preview_map, profile, source_overrides
+                )
                 if not dry_run and (new_text != c_text or new_author != c_author):
                     cell.comment = Comment(new_text, new_author or "")
+
+    if formula_warning_coords:
+        if len(formula_warning_coords) == 1:
+            ref = formula_warning_coords[0]
+        elif len(formula_warning_coords) <= 4:
+            ref = ", ".join(formula_warning_coords)
+        else:
+            ref = (
+                f"{formula_warning_coords[0]}..{formula_warning_coords[-1]} "
+                f"({len(formula_warning_coords)} hücre)"
+            )
+        warnings.append(
+            f"{ws.title}!{ref}: Formül metninde hassas ifade tespit edildi; "
+            "formül bozulmaması için değiştirilmedi."
+        )
 
 
 def anonymize_xlsx(
@@ -317,41 +345,36 @@ def anonymize_xlsx(
     ollama_model: str | None = None,
     ollama_url: str = DEFAULT_OLLAMA_URL,
     ollama_timeout: float = DEFAULT_OLLAMA_TIMEOUT,
+    profile: ProfileConfig | None = None,
 ) -> AnonResult:
     """Anonymize an ``.xlsx`` or ``.xlsm`` workbook (hidden sheets, comments, metadata)."""
     src = Path(source_path)
     dst = Path(output_path)
+    active_profile = profile if profile is not None else load_profile()
 
     counts: dict[str, int] = {}
     warnings: list[str] = []
-    preview_map: dict[tuple[str, str], tuple[str, int]] = {}
+    preview_map: dict[tuple[str, str], tuple[str, int, str]] = {}
 
-    keep_vba = src.suffix.lower() == ".xlsm"
-    wb = openpyxl.load_workbook(src, data_only=False, keep_vba=keep_vba)
+    wb = openpyxl.load_workbook(src, data_only=False, keep_vba=src.suffix.lower() == ".xlsm")
     try:
-        # Pass 1: discover VKN/TCKN-anchored party names across ALL sheets (hidden included)
-        table_companies, table_persons = _collect_workbook_table_entities(wb, rules)
+        table_c, table_p, ambiguous, source_overrides = _collect_workbook_context(
+            wb, rules, mapper, active_profile
+        )
         effective_rules = (
-            rules.with_ner_entities(table_companies, table_persons)
-            if (table_companies or table_persons)
-            else rules
+            rules.with_ner_entities(table_c, table_p) if (table_c or table_p) else rules
         )
 
-        if ollama_model:
-            full_text = _collect_workbook_text(wb)
-            if full_text.strip():
-                companies, persons, ner_warnings = extract_ner_entities(
-                    full_text,
-                    ollama_model,
-                    ollama_url,
-                    timeout=ollama_timeout,
-                    whitelist=effective_rules.whitelist,
-                )
-                warnings.extend(ner_warnings)
-                if companies or persons:
-                    effective_rules = effective_rules.with_ner_entities(companies, persons)
+        effective_rules = apply_ambiguous_ollama_candidates(
+            effective_rules,
+            ambiguous,
+            ollama_model,
+            ollama_url,
+            ollama_timeout,
+            source_overrides,
+            warnings,
+        )
 
-        # Pass 2: anonymize cells, comments, and headers/footers across ALL sheets
         for ws in wb.worksheets:
             _anonymize_sheet_cells(
                 ws,
@@ -361,19 +384,33 @@ def anonymize_xlsx(
                 warnings,
                 preview_map,
                 scale_amounts,
+                active_profile,
+                source_overrides,
                 dry_run=dry_run,
             )
             _anonymize_header_footer(
-                ws, effective_rules, mapper, counts, preview_map, dry_run=dry_run
+                ws,
+                effective_rules,
+                mapper,
+                counts,
+                preview_map,
+                active_profile,
+                source_overrides,
+                dry_run=dry_run,
             )
 
-        # Step 3: anonymize sheet titles while respecting Excel's 31-char limit & uniqueness
         used_titles: set[str] = set()
         rename_map: dict[str, str] = {}
         for ws in wb.worksheets:
             old_title = ws.title
             anon_title = _anonymize_with_preview(
-                old_title, effective_rules, mapper, counts, preview_map
+                old_title,
+                effective_rules,
+                mapper,
+                counts,
+                preview_map,
+                active_profile,
+                source_overrides,
             )
             if anon_title != old_title:
                 final_title = _sanitize_sheet_title(anon_title, used_titles)
@@ -383,7 +420,6 @@ def anonymize_xlsx(
             else:
                 used_titles.add(old_title.casefold())
 
-        # Step 4: rewrite cross-sheet formula references for any renamed sheets
         if not dry_run and rename_map:
             for ws in wb.worksheets:
                 for row in ws.iter_rows():
@@ -402,8 +438,8 @@ def anonymize_xlsx(
         wb.close()
 
     previews = [
-        EntityPreview(category=cat, raw_text=display, alias=alias, count=cnt)
-        for (cat, alias), (display, cnt) in sorted(
+        EntityPreview(category=cat, raw_text=display, alias=alias, count=cnt, source=src_tag)
+        for (cat, alias), (display, cnt, src_tag) in sorted(
             preview_map.items(), key=lambda kv: (kv[0][0], kv[0][1])
         )
     ]

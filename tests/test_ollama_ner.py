@@ -1,4 +1,4 @@
-"""Tests for Ollama NER HTTP error handling, think:false fallback, and circuit breaker."""
+"""Tests for targeted Ollama classification, HTTP 404/tags, think:false, and circuit breaker."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import openpyxl
 import pytest
 
 from doc_anon.cli import main
-from doc_anon.ollama_ner import OllamaError, extract_ner_entities
+from doc_anon.ollama_ner import OllamaError, classify_ambiguous_bodies
 
 
 class _FakeHTTPResponse:
@@ -51,7 +51,7 @@ def test_http_404_reads_error_body_and_lists_installed_models() -> None:
         patch("urllib.request.urlopen", side_effect=fake_urlopen),
         pytest.raises(OllamaError) as exc_info,
     ):
-        extract_ner_entities("Örnek metin", model="gemma4")
+        classify_ambiguous_bodies(["DENİZ YILMAZ"], model="gemma4")
 
     msg = str(exc_info.value)
     assert exc_info.value.fatal is True
@@ -75,8 +75,11 @@ def test_sends_think_false_and_retries_without_think_when_rejected() -> None:
                 "message": {
                     "content": json.dumps(
                         {
-                            "companies": ["Yıldızlar Grubu", "LUCA DEFTER", "Luca_Mutabakat"],
-                            "persons": ["Kaan Yavuz"],
+                            "classifications": [
+                                {"text": "Yıldızlar Grubu", "label": "FIRMA"},
+                                {"text": "LUCA DEFTER", "label": "FIRMA"},
+                                {"text": "Kaan Yavuz", "label": "KISI"},
+                            ]
                         },
                         ensure_ascii=False,
                     )
@@ -85,21 +88,23 @@ def test_sends_think_false_and_retries_without_think_when_rejected() -> None:
         )
 
     with patch("urllib.request.urlopen", side_effect=fake_urlopen):
-        companies, persons, _warnings = extract_ner_entities(
-            "Kaan Yavuz Yıldızlar Grubu LUCA DEFTER Luca_Mutabakat",
+        cands, _warnings = classify_ambiguous_bodies(
+            ["Yıldızlar Grubu", "LUCA DEFTER", "Kaan Yavuz"],
             model="gemma4:e4b",
         )
 
     assert len(seen_payloads) == 2
-    assert companies == ["Yıldızlar Grubu"]
-    assert persons == ["Kaan Yavuz"]
+    assert [(c.text, c.kind, c.source) for c in cands] == [
+        ("Yıldızlar Grubu", "FIRMA", "ollama"),
+        ("Kaan Yavuz", "KISI", "ollama"),
+    ]
 
 
 def test_cli_circuit_breaker_stops_waiting_after_first_timeout(tmp_path: Path, capsys) -> None:
     for idx in (1, 2, 3):
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws["A1"] = f"ORNEK METAL A.Ş. Kayıt {idx}"
+        ws["A1"] = f"MF {idx} 15/11 DENİZ YILMAZ"
         wb.save(tmp_path / f"dosya_{idx}.xlsx")
         wb.close()
 
@@ -126,3 +131,9 @@ def test_cli_circuit_breaker_stops_waiting_after_first_timeout(tmp_path: Path, c
     assert rc == 1
     assert call_count == 1
     assert "devre kesici" in out_text.lower() or "devre dışı" in out_text.lower()
+
+
+def test_classify_ambiguous_bodies_disabled_returns_empty() -> None:
+    cands_off, warns_off = classify_ambiguous_bodies(["DENİZ YILMAZ"], model=None)
+    assert cands_off == []
+    assert warns_off == []

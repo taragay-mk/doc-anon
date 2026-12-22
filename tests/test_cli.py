@@ -164,7 +164,7 @@ def test_cli_missing_rules_file_falls_back_to_zero_config(tmp_path: Path, capsys
 
 def test_cli_ollama_ner_mocked_and_connection_error(tmp_path: Path, capsys) -> None:
     src = tmp_path / "serbest.xlsx"
-    _make_simple_xlsx(src, "Ödeme Kaan Yavuz tarafından Yıldızlar Grubu hesabına yapıldı.")
+    _make_simple_xlsx(src, "MF 66 23/11 DENİZ YILMAZ")
     out = tmp_path / "serbest_anon.xlsx"
 
     fake_response = _FakeHTTPResponse(
@@ -172,8 +172,9 @@ def test_cli_ollama_ner_mocked_and_connection_error(tmp_path: Path, capsys) -> N
             "message": {
                 "content": json.dumps(
                     {
-                        "companies": ["Yıldızlar Grubu"],
-                        "persons": ["Kaan Yavuz"],
+                        "classifications": [
+                            {"text": "DENİZ YILMAZ", "label": "KISI"},
+                        ]
                     },
                     ensure_ascii=False,
                 )
@@ -187,10 +188,8 @@ def test_cli_ollama_ner_mocked_and_connection_error(tmp_path: Path, capsys) -> N
     wb = openpyxl.load_workbook(out)
     try:
         val = str(wb.active["A1"].value)
-        assert "Kaan Yavuz" not in val
-        assert "Yıldızlar Grubu" not in val
-        assert "KISI_01" in val
-        assert "FIRMA_01" in val
+        assert "DENİZ YILMAZ" not in val
+        assert val == "MF 66 23/11 KISI_01"
     finally:
         wb.close()
 
@@ -204,6 +203,30 @@ def test_cli_ollama_ner_mocked_and_connection_error(tmp_path: Path, capsys) -> N
     assert rc_err == 1
     assert "Hata" in err_out
     assert "Ollama" in err_out
+
+
+def test_cli_profile_flag_and_dry_run_source_column(tmp_path: Path, monkeypatch) -> None:
+    from rich.console import Console
+
+    import doc_anon.cli as cli_mod
+
+    src = tmp_path / "profil_test.xlsx"
+    _make_simple_xlsx(src, "191.108.20 | UTTS (PS) | 03/11/2026-153-ORNEK AKARYAKIT")
+
+    console = Console(width=120, record=True, force_terminal=False)
+    monkeypatch.setattr(cli_mod, "Console", lambda: console)
+    rc = main([str(src), "--profile", "tr-muhasebe", "--dry-run"])
+    out_text = console.export_text()
+    assert rc == 0
+    assert "Kaynak" in out_text
+    assert "bucket_rule" in out_text
+    assert "FIRMA_01" in out_text
+
+    # Generic profile also executes cleanly
+    console_gen = Console(width=120, record=True, force_terminal=False)
+    monkeypatch.setattr(cli_mod, "Console", lambda: console_gen)
+    rc_gen = main([str(src), "--profile", "generic", "--dry-run"])
+    assert rc_gen == 0
 
 
 def test_cli_narrow_and_wide_terminal_rendering_preserves_full_filenames(

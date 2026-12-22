@@ -1,4 +1,4 @@
-"""Optional local Ollama NER client using only Python stdlib."""
+"""Optional targeted local Ollama NER client using only Python stdlib."""
 
 from __future__ import annotations
 
@@ -9,19 +9,21 @@ import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 
+from .config import AnonRules
 from .entities import is_non_entity_company, is_stopword_or_company_like_person
 from .mapper import normalize_key, normalize_whitespace, tr_casefold
+from .models import Candidate
 
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_TIMEOUT = 180.0
-_DEFAULT_CHUNK_SIZE = 3500
-_SYSTEM_PROMPT = (
-    "Sen Türkçe ve uluslararası belgelerde yalnızca kişi ve şirket/kurum adlarını bulan "
-    "bir varlık çıkarma (NER) motorusun. "
-    "Sadece verilen metinde birebir geçen özel şirket unvanlarını ve gerçek kişi adlarını çıkar. "
-    "Muhasebe başlıklarını, yazılım/sekme adlarını (ör. LUCA, mizan, muavin), tarihleri, "
-    "şehir/ülke adlarını, vergi terimlerini veya sayısal kodları ekleme. "
-    'Yanıtını yalnızca geçerli JSON olarak ver: {"companies": [...], "persons": [...]}.'
+_CLASSIFY_BATCH_SIZE = 40
+_CLASSIFY_SYSTEM_PROMPT = (
+    "Sen Türkçe muhasebe belgelerindeki kısa belirsiz açıklamaları sınıflandıran bir "
+    "varlık motorusun. Verilen her metin öğesini yalnızca şunlardan biri olarak etiketle: "
+    '"KISI" (gerçek kişi adı), "FIRMA" (şirket/kurum/işletme adı) veya "NONE" '
+    "(açıklama, başlık, vergi terimi veya özel ad değil). "
+    "Yanıtını yalnızca geçerli JSON olarak ver: "
+    '{"classifications": [{"text": "...", "label": "KISI|FIRMA|NONE"}]}.'
 )
 
 
@@ -45,62 +47,10 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
-def chunk_text(text: str, max_chars: int = _DEFAULT_CHUNK_SIZE) -> list[str]:
-    """Split text into chunks up to ``max_chars`` preferring line boundaries."""
-    if not text or not text.strip():
-        return []
-    chunks: list[str] = []
-    current: list[str] = []
-    cur_len = 0
-
-    for line in text.splitlines(keepends=True):
-        if len(line) > max_chars:
-            if current:
-                chunks.append("".join(current))
-                current = []
-                cur_len = 0
-            for start in range(0, len(line), max_chars):
-                piece = line[start : start + max_chars]
-                if piece.strip():
-                    chunks.append(piece)
-            continue
-
-        if cur_len + len(line) > max_chars and current:
-            chunks.append("".join(current))
-            current = [line]
-            cur_len = len(line)
-        else:
-            current.append(line)
-            cur_len += len(line)
-
-    if current and "".join(current).strip():
-        chunks.append("".join(current))
-    return chunks
-
-
-def _validate_ner_payload(raw_json_text: str) -> tuple[list[str], list[str]]:
-    try:
-        data = json.loads(raw_json_text)
-    except json.JSONDecodeError as exc:
-        raise OllamaError(f"Ollama geçersiz JSON döndürdü: {exc}") from exc
-
-    if not isinstance(data, dict):
-        raise OllamaError("Ollama JSON yanıtı bir nesne (dict) olmalıdır.")
-
-    companies_raw = data.get("companies", [])
-    persons_raw = data.get("persons", [])
-    if not isinstance(companies_raw, list) or not isinstance(persons_raw, list):
-        raise OllamaError("Ollama JSON yanıtında 'companies' ve 'persons' liste olmalıdır.")
-
-    companies = [c.strip() for c in companies_raw if isinstance(c, str) and c.strip()]
-    persons = [p.strip() for p in persons_raw if isinstance(p, str) and p.strip()]
-    return companies, persons
-
-
 def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
     try:
         body = exc.read().decode("utf-8", errors="replace").strip()
-    except Exception:
+    except (OSError, ValueError):
         return exc.reason or ""
     if not body:
         return exc.reason or ""
@@ -114,28 +64,21 @@ def _extract_http_error_detail(exc: urllib.error.HTTPError) -> str:
 
 
 def _list_installed_models(url: str, timeout: float = 5.0) -> list[str]:
-    tags_url = f"{url.rstrip('/')}/api/tags"
-    req = urllib.request.Request(tags_url, method="GET")
+    req = urllib.request.Request(f"{url.rstrip('/')}/api/tags", method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-        data = json.loads(raw.decode("utf-8"))
+            data = json.loads(resp.read().decode("utf-8"))
         models = data.get("models", []) if isinstance(data, dict) else []
-        names = [
+        return [
             m["name"].strip()
             for m in models
             if isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"].strip()
         ]
-        return names
-    except Exception:
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, UnicodeDecodeError):
         return []
 
 
-def _send_chat_request(
-    endpoint: str,
-    body: dict[str, object],
-    timeout: float,
-) -> bytes:
+def _send_chat_request(endpoint: str, body: dict[str, object], timeout: float) -> bytes:
     req = urllib.request.Request(
         endpoint,
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -153,12 +96,13 @@ def _should_retry_without_think(code: int, detail: str) -> bool:
     return "think" in low or "unknown field" in low or "not supported" in low or "invalid" in low
 
 
-def _call_ollama_chat(
-    chunk: str,
+def _post_json_chat(
+    system_prompt: str,
+    user_content: str,
     model: str,
     url: str,
     timeout: float,
-) -> tuple[list[str], list[str]]:
+) -> str:
     endpoint = f"{url.rstrip('/')}/api/chat"
     body: dict[str, object] = {
         "model": model,
@@ -166,11 +110,10 @@ def _call_ollama_chat(
         "think": False,
         "format": "json",
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": f"Metin:\n{chunk}"},
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
         ],
     }
-
     try:
         raw_bytes = _send_chat_request(endpoint, body, timeout)
     except urllib.error.HTTPError as exc:
@@ -181,9 +124,9 @@ def _call_ollama_chat(
             try:
                 raw_bytes = _send_chat_request(endpoint, fallback_body, timeout)
             except urllib.error.HTTPError as retry_exc:
-                retry_detail = _extract_http_error_detail(retry_exc)
+                r_detail = _extract_http_error_detail(retry_exc)
                 raise OllamaError(
-                    f"Ollama HTTP hatası ({retry_exc.code}): {retry_detail} ({endpoint})",
+                    f"Ollama HTTP hatası ({retry_exc.code}): {r_detail} ({endpoint})",
                     fatal=retry_exc.code == 404,
                 ) from retry_exc
             except TimeoutError as retry_exc:
@@ -197,15 +140,16 @@ def _call_ollama_chat(
                     fatal=True,
                 ) from retry_exc
             except OSError as retry_exc:
-                raise OllamaError(f"Ollama ağ hatası ({endpoint}): {retry_exc}", fatal=True) from (
-                    retry_exc
-                )
+                raise OllamaError(
+                    f"Ollama ağ hatası ({endpoint}): {retry_exc}", fatal=True
+                ) from retry_exc
         elif exc.code == 404:
             installed = _list_installed_models(url)
-            if installed:
-                suggestion = f"yüklü modeller: {', '.join(installed)}"
-            else:
-                suggestion = "yüklü model listesi alınamadı (/api/tags)"
+            suggestion = (
+                f"yüklü modeller: {', '.join(installed)}"
+                if installed
+                else "yüklü model listesi alınamadı (/api/tags)"
+            )
             raise OllamaError(
                 f"Ollama model '{model}' bulunamadı (HTTP 404: {detail}); {suggestion}",
                 fatal=True,
@@ -232,84 +176,125 @@ def _call_ollama_chat(
 
     if not isinstance(envelope, dict):
         raise OllamaError("Ollama yanıt zarfı geçersiz.")
-
-    content: str | None = None
-    message = envelope.get("message")
-    if isinstance(message, dict) and isinstance(message.get("content"), str):
-        content = message["content"]
-    elif isinstance(envelope.get("response"), str):
-        content = envelope["response"]
-
-    if content is None:
-        raise OllamaError("Ollama yanıtında 'message.content' veya 'response' alanı bulunamadı.")
-
-    return _validate_ner_payload(content)
+    msg = envelope.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+        return msg["content"]
+    if isinstance(envelope.get("response"), str):
+        return envelope["response"]
+    raise OllamaError("Ollama yanıtında 'message.content' veya 'response' alanı bulunamadı.")
 
 
-def extract_ner_entities(
-    text: str,
-    model: str,
+def classify_ambiguous_bodies(
+    bodies: Sequence[str],
+    model: str | None,
     url: str = DEFAULT_OLLAMA_URL,
     *,
     timeout: float = DEFAULT_OLLAMA_TIMEOUT,
     whitelist: Sequence[str] = (),
-    max_chars: int = _DEFAULT_CHUNK_SIZE,
-) -> tuple[list[str], list[str], list[str]]:
-    """Run local Ollama NER on ``text`` and return ``(companies, persons, warnings)``."""
+) -> tuple[list[Candidate], list[str]]:
+    """Classify only ambiguous short voucher bodies via local Ollama (``KISI``/``FIRMA``/``NONE``).
+
+    Returns ``(candidates, warnings)`` with ``source="ollama"``. Returns ``([], [])`` immediately
+    when ``model`` is disabled or ``bodies`` is empty.
+    """
+    if not model or not bodies:
+        return [], []
+
     warnings: list[str] = []
     if not is_loopback_url(url):
         warnings.append(
             f"Uyarı: Ollama URL yerel değil ({url}); belge metni dış sunucuya gönderilebilir."
         )
 
-    chunks = chunk_text(text, max_chars=max_chars)
-    if not chunks:
-        return [], [], warnings
-
     whitelist_folded = {normalize_whitespace(tr_casefold(w)) for w in whitelist if w.strip()}
-    text_folded = normalize_whitespace(tr_casefold(text))
+    unique_items: list[str] = []
+    allowed_by_folded: dict[str, str] = {}
+    for raw in bodies:
+        cleaned = normalize_whitespace(raw)
+        folded = normalize_whitespace(tr_casefold(cleaned))
+        if (
+            not cleaned
+            or len(cleaned) < 3
+            or len(cleaned) > 80
+            or folded in whitelist_folded
+            or folded in allowed_by_folded
+        ):
+            continue
+        allowed_by_folded[folded] = cleaned
+        unique_items.append(cleaned)
 
-    seen_companies: set[str] = set()
-    seen_persons: set[str] = set()
-    companies: list[str] = []
-    persons: list[str] = []
-    single_word_company_warnings: list[str] = []
+    if not unique_items:
+        return [], warnings
 
-    for chunk in chunks:
-        found_companies, found_persons = _call_ollama_chat(chunk, model, url, timeout)
+    candidates: list[Candidate] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for start in range(0, len(unique_items), _CLASSIFY_BATCH_SIZE):
+        batch = unique_items[start : start + _CLASSIFY_BATCH_SIZE]
+        prompt = "Öğeler:\n" + json.dumps(batch, ensure_ascii=False)
+        raw_content = _post_json_chat(_CLASSIFY_SYSTEM_PROMPT, prompt, model, url, timeout)
+        try:
+            payload = json.loads(raw_content)
+        except json.JSONDecodeError as exc:
+            raise OllamaError(f"Ollama geçersiz JSON döndürdü: {exc}") from exc
+        entries = payload.get("classifications") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            raise OllamaError("Ollama JSON yanıtında 'classifications' liste olmalıdır.")
 
-        for comp in found_companies:
-            cleaned = normalize_whitespace(comp)
-            folded = normalize_whitespace(tr_casefold(cleaned))
-            if len(cleaned) < 2 or cleaned.isdigit():
+        for entry in entries:
+            if not isinstance(entry, dict):
                 continue
-            if is_non_entity_company(cleaned):
+            text_raw = entry.get("text")
+            label_raw = entry.get("label")
+            if not isinstance(text_raw, str) or not isinstance(label_raw, str):
                 continue
-            if folded in whitelist_folded or folded not in text_folded:
+            label = label_raw.strip().upper()
+            if label not in ("KISI", "FIRMA"):
                 continue
-            if len(cleaned.split()) == 1:
-                single_word_company_warnings.append(cleaned)
+            folded = normalize_whitespace(tr_casefold(text_raw))
+            original = allowed_by_folded.get(folded)
+            if original is None:
                 continue
-            key = normalize_key("FIRMA", cleaned)
-            if key not in seen_companies:
-                seen_companies.add(key)
-                companies.append(cleaned)
+            if label == "KISI" and is_stopword_or_company_like_person(original):
+                continue
+            if label == "FIRMA" and is_non_entity_company(original):
+                continue
+            key = (label, normalize_key(label, original))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                candidates.append(
+                    Candidate(
+                        text=original,
+                        kind=label,
+                        source="ollama",
+                        confidence=0.78,
+                        reason="ambiguous_body_classified",
+                    )
+                )
+    return candidates, warnings
 
-        for person in found_persons:
-            cleaned = normalize_whitespace(person)
-            folded = normalize_whitespace(tr_casefold(cleaned))
-            if len(cleaned) < 2 or is_stopword_or_company_like_person(cleaned):
-                continue
-            if folded in whitelist_folded or folded not in text_folded:
-                continue
-            key = normalize_key("KISI", cleaned)
-            if key not in seen_persons:
-                seen_persons.add(key)
-                persons.append(cleaned)
 
-    if single_word_company_warnings:
-        unique_single = sorted(set(single_word_company_warnings))
-        preview = ", ".join(unique_single[:5])
-        warnings.append(f"Ollama tek kelimelik FIRMA adayı elendi (doğrulayın): {preview}")
-
-    return companies, persons, warnings
+def apply_ambiguous_ollama_candidates(
+    rules: AnonRules,
+    ambiguous: Sequence[str],
+    model: str | None,
+    url: str,
+    timeout: float,
+    source_overrides: dict[str, str],
+    warnings: list[str],
+) -> AnonRules:
+    """Classify ambiguous short bodies via Ollama and merge discovered entities into ``rules``."""
+    if not model or not ambiguous:
+        return rules
+    ollama_cands, ner_warnings = classify_ambiguous_bodies(
+        ambiguous,
+        model,
+        url,
+        timeout=timeout,
+        whitelist=rules.whitelist,
+    )
+    warnings.extend(ner_warnings)
+    o_comps = [c.text for c in ollama_cands if c.kind == "FIRMA"]
+    o_pers = [c.text for c in ollama_cands if c.kind == "KISI"]
+    for cand in ollama_cands:
+        source_overrides[normalize_whitespace(cand.text).casefold()] = "ollama"
+    return rules.with_ner_entities(o_comps, o_pers) if (o_comps or o_pers) else rules

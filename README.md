@@ -10,11 +10,12 @@ Metin bazlı PDF, XLSX ve XLSM dosyalarındaki şirket adı, kişi adı ve hassa
 
 - **Saf standart kütüphane + `pymupdf` + `openpyxl` + `rich`:** `pandas`, `tqdm` veya `xlsxwriter` kullanılmaz.
 - **Sıfır ayarlı Türkçe/uluslararası varlık tespiti:** `rules.toml` olmadan da `A.Ş.`, `LTD. ŞTİ.`, `ANONİM ŞİRKETİ`, `LİMİTED ŞİRKETİ`, `KOOP.`, `HOLDİNG`, `GmbH`, `DOOEL`, `LLC`, `INC.`, `CORP.`, `A.G.` unvanlarını (iki satıra bölünmüşler dahil) ve etiketli/unvanlı kişi adlarını otomatik yakalar.
-- **Doğrulamalı Türkçe algılayıcılar:** GİB kontrol basamaklı 10 haneli VKN, 11 haneli TCKN, ISO 13616 mod-97 doğrulamalı `TR` IBAN, 16 haneli MERSİS, e-posta ve telefon numaraları.
-- **Deterministik takma adlar:** Unicode NFC, NBSP ve Türkçe `İ/i`, `I/ı` + noktalama duyarlı normalizasyonla aynı değer dosya içinde ve `--map-file mapping.json` ile dosyalar arasında hep aynı takma ada (`FIRMA_01`, `KISI_01`, `VKN_01`, `TCKN_01`, `IBAN_01`, `MERSIS_01`, `EPOSTA_01`, `TEL_01`) dönüşür.
+- **Doğrulamalı Türkçe algılayıcılar:** GİB kontrol basamaklı 10 haneli VKN, 11 haneli TCKN, ISO 13616 mod-97 doğrulamalı `TR` IBAN, 16 haneli MERSİS, standart Türk araç plakası (`PLAKA_XX`), e-posta ve telefon numaraları.
+- **Alan profili ve ortak bölümleme:** Yerleşik `tr-muhasebe` profili (`--profile tr-muhasebe` / `generic`) ile `|`, `DD/MM/YYYY-belge_no-`, `PS`/`MF` fiş+tarih önekleri ve gövde içi ` / ` taraf ayracı offset korunarak parçalanır.
+- **Deterministik takma adlar:** Unicode NFC, NBSP ve Türkçe `İ/i`, `I/ı` + noktalama duyarlı normalizasyonla aynı değer dosya içinde ve `--map-file mapping.json` ile dosyalar arasında hep aynı takma ada (`FIRMA_01`, `KISI_01`, `VKN_01`, `TCKN_01`, `IBAN_01`, `MERSIS_01`, `PLAKA_01`, `EPOSTA_01`, `TEL_01`) dönüşür.
 - **Kalıcı PDF temizliği:** Kelime/satır koordinatlı eşleme, iki adımlı redaction (`add_redact_annot` → `apply_redactions`) + ayrı metin yerleştirme (çok satırlı unvanlarda takma ad ilk satıra yazılır), `set_small_glyph_heights(True)`, `/Info` ve XMP metadata temizliği ve `garbage=4, deflate=True` kaydı.
 - **Kapsamlı XLSX/XLSM koruması:** Hücre metinleri, yorumlar, sekme adları (31 karakter sınırı + formül referans güncellemesi), üstbilgi/altbilgi, gizli sekmeler, `.xlsm` için `keep_vba=True`, `wb.properties` temizliği ve opsiyonel `--scale-amounts` (`Decimal` tabanlı, tarih/yüzde/yıl/hesap kodu korumalı).
-- **Önizleme ve opsiyonel yerel AI NER:** `--dry-run` ile hiçbir dosya yazmadan önizleme; varsayılan kapalı `--ollama-model` ile yerel Ollama (`qwen3`, `gemma4` vb.) üzerinden etiket/ek taşımayan serbest metin kişi ve şirket adlarının ek tespiti.
+- **Önizleme ve hedefli yerel AI NER:** `--dry-run` ile hiçbir dosya yazmadan `Kaynak` sütunlu önizleme; varsayılan kapalı `--ollama-model` ile yalnızca `Segmenter` ve kural motorundan artakalan **belirsiz kısa gövdeleri** (`MF 66 23/11 ...` gibi) `classify_ambiguous_bodies` üzerinden sınıflandırır.
 
 ### Kurulum
 
@@ -86,12 +87,13 @@ doc-anon "C:\Kopya\*.xlsx" --aggressive-names --ollama-model gemma4:e4b --ollama
 | `inputs` | Bir veya daha fazla `.pdf` / `.xlsx` / `.xlsm` dosyası, glob deseni veya klasör |
 | `-o`, `--output` | Yalnızca tek dosya girişinde çıktı dosya yolu |
 | `--output-dir` | Çıktı klasörü (tekli, çoklu ve klasör girişlerinde kullanılır) |
+| `--profile` | Yerleşik alan profili: `tr-muhasebe` (varsayılan) veya `generic` |
 | `--rules` | Opsiyonel TOML kural dosyası (verilmezse/yoksa/boşsa otomatik tespit kullanılır) |
 | `--map-file` | Dosyalar arası tutarlı takma ad için UTF-8 JSON eşleme dosyası |
 | `--scale-amounts` | XLSX/XLSM parasal sayısal hücreleri verilen katsayıyla çarpar (`Decimal`) |
 | `--aggressive-names` | Etiket olmadan 2–4 kelimelik Title Case / ALL CAPS Türkçe isim adaylarını da yakala |
-| `--dry-run` | Hiçbir dosya (verilse bile `mapping.json`) yazmadan tespit edilen varlıkları önizle |
-| `--ollama-model` | Opsiyonel yerel Ollama NER model adı (varsayılan: kapalı; ör. `gemma4:e4b`, `qwen3:8b`) |
+| `--dry-run` | Hiçbir dosya (verilse bile `mapping.json`) yazmadan tespit edilen varlıkları `Kaynak` sütunuyla önizle |
+| `--ollama-model` | Opsiyonel yerel Ollama modeli; yalnızca belirsiz kısa gövdeleri sınıflandırır (varsayılan: kapalı; ör. `gemma4:e4b`, `qwen3:8b`) |
 | `--ollama-url` | Ollama sunucu adresi (varsayılan: `http://127.0.0.1:11434`) |
 | `--ollama-timeout` | Ollama istek zaman aşımı saniyesi (varsayılan: `180`) |
 | `--version` | Sürüm bilgisini göster |
@@ -133,11 +135,12 @@ A Python CLI tool that deterministically anonymizes company names, person names,
 
 - **Pure stdlib + `pymupdf` + `openpyxl` + `rich`:** No `pandas`, `tqdm`, or `xlsxwriter` dependencies.
 - **Zero-config Turkish/international entity detection:** Works out of the box without `rules.toml`, detecting legal suffixes (`A.Ş.`, `LTD. ŞTİ.`, `ANONİM ŞİRKETİ`, `LİMİTED ŞİRKETİ`, `KOOP.`, `HOLDİNG`, `GmbH`, `DOOEL`, `LLC`, `INC.`, `CORP.`, `A.G.`, including 2-line wrapped titles) and labeled/title-anchored person names.
-- **Validated Turkish detectors:** GIB check-digit 10-digit VKN, 11-digit TCKN, ISO 13616 mod-97 validated `TR` IBAN, 16-digit MERSIS, email, and phone numbers.
-- **Deterministic aliases:** Unicode NFC, NBSP, Turkish `İ/i` – `I/ı`, and legal suffix punctuation normalization ensure identical values map to the same alias (`FIRMA_01`, `KISI_01`, `VKN_01`, `TCKN_01`, `IBAN_01`, `MERSIS_01`, `EPOSTA_01`, `TEL_01`) within and across files via `--map-file mapping.json`.
+- **Validated Turkish detectors:** GIB check-digit 10-digit VKN, 11-digit TCKN, ISO 13616 mod-97 validated `TR` IBAN, 16-digit MERSIS, standard Turkish license plates (`PLAKA_XX`), email, and phone numbers.
+- **Domain profile & shared segmenter:** Built-in `tr-muhasebe` profile (`--profile tr-muhasebe` / `generic`) with offset-preserving segmentation for `|`, `DD/MM/YYYY-doc_no-`, `PS`/`MF` voucher+date prefixes, and in-body ` / ` party separators.
+- **Deterministic aliases:** Unicode NFC, NBSP, Turkish `İ/i` – `I/ı`, and legal suffix punctuation normalization ensure identical values map to the same alias (`FIRMA_01`, `KISI_01`, `VKN_01`, `TCKN_01`, `IBAN_01`, `MERSIS_01`, `PLAKA_01`, `EPOSTA_01`, `TEL_01`) within and across files via `--map-file mapping.json`.
 - **Permanent PDF redaction:** Word/line-coordinate matching, two-step redaction (`add_redact_annot` → `apply_redactions`) followed by separate text insertion (wrapped titles write the alias into the first line box), `set_small_glyph_heights(True)`, `/Info` and XMP metadata cleanup, and `garbage=4, deflate=True` saving.
 - **Comprehensive XLSX/XLSM protection:** Anonymizes cell text, comments, sheet titles (31-character limit + formula reference rewriting), headers/footers, hidden sheets, `keep_vba=True` for `.xlsm`, `wb.properties` metadata, and optional `--scale-amounts` (`Decimal`-based, preserving dates, percentages, years 1990–2050, and account codes).
-- **Preview & optional local AI NER:** `--dry-run` previews detections without writing any file or `mapping.json`; opt-in `--ollama-model` calls a local Ollama instance (`qwen3`, `gemma4`, etc.) to capture unlabeled free-text company and person names.
+- **Preview & targeted local AI NER:** `--dry-run` previews detections with a `Kaynak` (source) column without writing any file or `mapping.json`; opt-in `--ollama-model` classifies only **ambiguous short bodies** remaining after segmentation and rule-based detection via `classify_ambiguous_bodies`.
 
 ### Installation
 
@@ -209,12 +212,13 @@ doc-anon "C:\Kopya\*.xlsx" --aggressive-names --ollama-model gemma4:e4b --ollama
 | `inputs` | One or more `.pdf` / `.xlsx` / `.xlsm` files, glob patterns, or folders |
 | `-o`, `--output` | Output file path (single-file input only) |
 | `--output-dir` | Output directory (for single, multi-file, or folder inputs) |
+| `--profile` | Built-in domain profile: `tr-muhasebe` (default) or `generic` |
 | `--rules` | Optional TOML rules file (defaults to zero-config auto-detection if missing/empty) |
 | `--map-file` | UTF-8 JSON mapping file for consistent cross-file aliases |
 | `--scale-amounts` | Multiply XLSX/XLSM numeric monetary cells by the given positive factor (`Decimal`) |
 | `--aggressive-names` | Also capture label-less 2–4 word Title Case / ALL CAPS Turkish name candidates |
-| `--dry-run` | Preview detected entities without writing output files or `mapping.json` |
-| `--ollama-model` | Optional local Ollama NER model name (default: off; e.g. `gemma4:e4b`, `qwen3:8b`) |
+| `--dry-run` | Preview detected entities with their `Kaynak` (source) without writing output files or `mapping.json` |
+| `--ollama-model` | Optional local Ollama model classifying only ambiguous short bodies (default: off; e.g. `gemma4:e4b`, `qwen3:8b`) |
 | `--ollama-url` | Ollama server base URL (default: `http://127.0.0.1:11434`) |
 | `--ollama-timeout` | Ollama request timeout in seconds (default: `180`) |
 | `--version` | Show version information |

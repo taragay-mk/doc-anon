@@ -272,6 +272,26 @@ def test_xlsx_zero_padded_vkn_and_invoice_prefix_preservation(tmp_path: Path) ->
         check.close()
 
 
+def test_xlsx_groups_formula_warnings_and_skips_sumif_false_positive(tmp_path: Path) -> None:
+    src = tmp_path / "formulas.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Mutabakat"
+    ws["A1"] = "ORNEK METAL A.Ş."
+    ws["B1"] = 100.0
+    ws["B2"] = '=SUMIF(A1:A1,"391 XML DIŞI (Z Raporu / Kantar / Fiş)",B1:B1)'
+    for row_idx in range(3, 8):
+        ws[f"B{row_idx}"] = f'=IF(A1="ORNEK METAL A.Ş.",{row_idx},0)'
+    wb.save(src)
+    wb.close()
+
+    out = tmp_path / "formulas_anon.xlsx"
+    result = anonymize_xlsx(src, out, AnonRules(), AnonMapper())
+    formula_warnings = [w for w in result.warnings if "Formül metninde" in w]
+    assert len(formula_warnings) == 1
+    assert "Mutabakat!B3..B7 (5 hücre)" in formula_warnings[0]
+
+
 def test_long_company_sheet_title_stays_within_31_chars(tmp_path: Path) -> None:
     src = tmp_path / "titles.xlsx"
     wb = openpyxl.Workbook()
