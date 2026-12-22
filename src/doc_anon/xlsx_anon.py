@@ -137,6 +137,101 @@ def _collect_workbook_context(wb: openpyxl.Workbook, ctx: PipelineContext) -> No
         ctx.ingest_segmented_rows(rows, number_formats=formats)
 
 
+def _find_adjacent_person_coords(ws: Worksheet, ctx: PipelineContext) -> set[str]:
+    if not ctx.effective_rules.detectors.detect_persons:
+        return set()
+    whitelist_folded = {
+        normalize_whitespace(tr_ascii_fold(w)) for w in ctx.effective_rules.whitelist if w.strip()
+    }
+    coords: set[str] = set()
+    rows = list(ws.iter_rows())
+    for r_idx, row in enumerate(rows):
+        for c_idx, cell in enumerate(row):
+            if not _is_person_label_cell(cell.value):
+                continue
+            for nr, nc in ((r_idx, c_idx + 1), (r_idx + 1, c_idx)):
+                if nr >= len(rows) or nc >= len(rows[nr]):
+                    continue
+                neighbor = rows[nr][nc]
+                n_val = neighbor.value
+                if (
+                    isinstance(n_val, str)
+                    and not n_val.startswith("=")
+                    and is_valid_person_candidate(n_val, profile=ctx.profile)
+                    and normalize_whitespace(tr_ascii_fold(n_val)) not in whitelist_folded
+                ):
+                    coords.add(neighbor.coordinate)
+    return coords
+
+
+def _process_string_cell(
+    cell: object,
+    ctx: PipelineContext,
+    adjacent_person_coords: set[str],
+    formula_warning_coords: list[str],
+    *,
+    dry_run: bool,
+) -> None:
+    val = cell.value  # type: ignore[attr-defined]
+    if val.startswith("="):
+        if ctx.detect_spans(val):
+            formula_warning_coords.append(cell.coordinate)  # type: ignore[attr-defined]
+        return
+    new_val = ctx.anonymize_text_value(val)
+    if new_val == val and cell.coordinate in adjacent_person_coords:  # type: ignore[attr-defined]
+        alias = ctx.mapper.get_or_create("KISI", val)
+        ctx.record_hit("KISI", val, alias, "table_anchor")
+        new_val = alias
+    if not dry_run and new_val != val:
+        cell.value = new_val  # type: ignore[attr-defined]
+
+
+def _process_numeric_cell(
+    cell: object,
+    ctx: PipelineContext,
+    scale_amounts: Decimal | None,
+    *,
+    dry_run: bool,
+) -> None:
+    val = cell.value  # type: ignore[attr-defined]
+    id_info = extract_id_from_value(val, number_format=cell.number_format)  # type: ignore[attr-defined]
+    if id_info is not None:
+        id_kind, digits = id_info
+        enabled = (
+            ctx.effective_rules.detectors.tckn
+            if id_kind == "TCKN"
+            else ctx.effective_rules.detectors.vkn
+        )
+        if enabled:
+            alias = ctx.mapper.get_or_create(id_kind, digits)
+            ctx.record_hit(id_kind, digits, alias, "checksum")
+            if not dry_run:
+                cell.value = alias  # type: ignore[attr-defined]
+    elif (
+        not dry_run and scale_amounts is not None and _should_scale_cell(val, cell.number_format)  # type: ignore[attr-defined]
+    ):
+        cell.value = _scale_numeric_value(val, scale_amounts)  # type: ignore[attr-defined]
+
+
+def _anonymize_cell_comment(cell: object, ctx: PipelineContext, *, dry_run: bool) -> None:
+    if cell.comment is None:  # type: ignore[attr-defined]
+        return
+    c_text = cell.comment.text or ""  # type: ignore[attr-defined]
+    c_author = cell.comment.author or ""  # type: ignore[attr-defined]
+    new_text = ctx.anonymize_text_value(c_text)
+    new_author = ctx.anonymize_text_value(c_author)
+    if not dry_run and (new_text != c_text or new_author != c_author):
+        cell.comment = Comment(new_text, new_author or "")  # type: ignore[attr-defined]
+
+
+def _format_formula_warning_ref(coords: list[str]) -> str:
+    if len(coords) == 1:
+        return coords[0]
+    if len(coords) <= 4:
+        return ", ".join(coords)
+    return f"{coords[0]}..{coords[-1]} ({len(coords)} hücre)"
+
+
 def _anonymize_sheet_cells(
     ws: Worksheet,
     ctx: PipelineContext,
@@ -144,89 +239,53 @@ def _anonymize_sheet_cells(
     *,
     dry_run: bool,
 ) -> None:
-    adjacent_person_coords: set[str] = set()
-    if ctx.effective_rules.detectors.detect_persons:
-        whitelist_folded = {
-            normalize_whitespace(tr_ascii_fold(w))
-            for w in ctx.effective_rules.whitelist
-            if w.strip()
-        }
-        rows = list(ws.iter_rows())
-        for r_idx, row in enumerate(rows):
-            for c_idx, cell in enumerate(row):
-                if not _is_person_label_cell(cell.value):
-                    continue
-                for nr, nc in ((r_idx, c_idx + 1), (r_idx + 1, c_idx)):
-                    if nr < len(rows) and nc < len(rows[nr]):
-                        neighbor = rows[nr][nc]
-                        n_val = neighbor.value
-                        if (
-                            isinstance(n_val, str)
-                            and not n_val.startswith("=")
-                            and is_valid_person_candidate(n_val, profile=ctx.profile)
-                            and normalize_whitespace(tr_ascii_fold(n_val)) not in whitelist_folded
-                        ):
-                            adjacent_person_coords.add(neighbor.coordinate)
-
+    adjacent_person_coords = _find_adjacent_person_coords(ws, ctx)
     formula_warning_coords: list[str] = []
     for row in ws.iter_rows():
         for cell in row:
             val = cell.value
             if isinstance(val, str):
-                if val.startswith("="):
-                    if ctx.detect_spans(val):
-                        formula_warning_coords.append(cell.coordinate)
-                else:
-                    new_val = ctx.anonymize_text_value(val)
-                    if new_val == val and cell.coordinate in adjacent_person_coords:
-                        alias = ctx.mapper.get_or_create("KISI", val)
-                        ctx.record_hit("KISI", val, alias, "table_anchor")
-                        new_val = alias
-                    if not dry_run and new_val != val:
-                        cell.value = new_val
+                _process_string_cell(
+                    cell, ctx, adjacent_person_coords, formula_warning_coords, dry_run=dry_run
+                )
             elif not isinstance(val, bool) and isinstance(val, (int, float, Decimal)):
-                id_info = extract_id_from_value(val, number_format=cell.number_format)
-                if id_info is not None:
-                    id_kind, digits = id_info
-                    enabled = (
-                        ctx.effective_rules.detectors.tckn
-                        if id_kind == "TCKN"
-                        else ctx.effective_rules.detectors.vkn
-                    )
-                    if enabled:
-                        alias = ctx.mapper.get_or_create(id_kind, digits)
-                        ctx.record_hit(id_kind, digits, alias, "checksum")
-                        if not dry_run:
-                            cell.value = alias
-                elif (
-                    not dry_run
-                    and scale_amounts is not None
-                    and _should_scale_cell(val, cell.number_format)
-                ):
-                    cell.value = _scale_numeric_value(val, scale_amounts)
-
-            if cell.comment is not None:
-                c_text = cell.comment.text or ""
-                c_author = cell.comment.author or ""
-                new_text = ctx.anonymize_text_value(c_text)
-                new_author = ctx.anonymize_text_value(c_author)
-                if not dry_run and (new_text != c_text or new_author != c_author):
-                    cell.comment = Comment(new_text, new_author or "")
+                _process_numeric_cell(cell, ctx, scale_amounts, dry_run=dry_run)
+            _anonymize_cell_comment(cell, ctx, dry_run=dry_run)
 
     if formula_warning_coords:
-        if len(formula_warning_coords) == 1:
-            ref = formula_warning_coords[0]
-        elif len(formula_warning_coords) <= 4:
-            ref = ", ".join(formula_warning_coords)
-        else:
-            ref = (
-                f"{formula_warning_coords[0]}..{formula_warning_coords[-1]} "
-                f"({len(formula_warning_coords)} hücre)"
-            )
+        ref = _format_formula_warning_ref(formula_warning_coords)
         ctx.warnings.append(
             f"{ws.title}!{ref}: Formül metninde hassas ifade tespit edildi; "
             "formül bozulmaması için değiştirilmedi."
         )
+
+
+def _rename_sheets_and_refs(
+    wb: openpyxl.Workbook,
+    ctx: PipelineContext,
+    *,
+    dry_run: bool,
+) -> None:
+    used_titles: set[str] = set()
+    rename_map: dict[str, str] = {}
+    for ws in wb.worksheets:
+        old_title = ws.title
+        anon_title = ctx.anonymize_text_value(old_title)
+        if anon_title != old_title:
+            final_title = _sanitize_sheet_title(anon_title, used_titles)
+            rename_map[old_title] = final_title
+            if not dry_run:
+                ws.title = final_title
+        else:
+            used_titles.add(old_title.casefold())
+
+    if dry_run or not rename_map:
+        return
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and cell.value.startswith("="):
+                    cell.value = _rewrite_sheet_refs(cell.value, rename_map)
 
 
 def anonymize_xlsx(
@@ -260,25 +319,7 @@ def anonymize_xlsx(
             _anonymize_sheet_cells(ws, ctx, scale_amounts, dry_run=dry_run)
             _anonymize_header_footer(ws, ctx, dry_run=dry_run)
 
-        used_titles: set[str] = set()
-        rename_map: dict[str, str] = {}
-        for ws in wb.worksheets:
-            old_title = ws.title
-            anon_title = ctx.anonymize_text_value(old_title)
-            if anon_title != old_title:
-                final_title = _sanitize_sheet_title(anon_title, used_titles)
-                rename_map[old_title] = final_title
-                if not dry_run:
-                    ws.title = final_title
-            else:
-                used_titles.add(old_title.casefold())
-
-        if not dry_run and rename_map:
-            for ws in wb.worksheets:
-                for row in ws.iter_rows():
-                    for cell in row:
-                        if isinstance(cell.value, str) and cell.value.startswith("="):
-                            cell.value = _rewrite_sheet_refs(cell.value, rename_map)
+        _rename_sheets_and_refs(wb, ctx, dry_run=dry_run)
 
         if not dry_run:
             dst.parent.mkdir(parents=True, exist_ok=True)

@@ -137,6 +137,26 @@ def _has_safe_boundaries(text: str, start: int, end: int) -> bool:
     return before_ok and after_ok
 
 
+def _iter_term_match_spans(
+    folded_text: str,
+    folded_term: str,
+    *,
+    allow_whitespace_flex: bool,
+) -> list[tuple[int, int]]:
+    if allow_whitespace_flex and " " in folded_term:
+        parts = [re.escape(part) for part in folded_term.split(" ")]
+        pattern = re.compile(r"[\s\u00a0]+".join(parts))
+        return [match.span() for match in pattern.finditer(folded_text)]
+
+    spans: list[tuple[int, int]] = []
+    search_from = 0
+    while (pos := folded_text.find(folded_term, search_from)) != -1:
+        f_end = pos + len(folded_term)
+        spans.append((pos, f_end))
+        search_from = f_end
+    return spans
+
+
 def _add_term_list_matches(
     text: str,
     folded_text: str,
@@ -157,44 +177,20 @@ def _add_term_list_matches(
         folded_term = normalize_whitespace(tr_casefold(term))
         if not folded_term or folded_term in whitelist_folded:
             continue
-
-        if allow_whitespace_flex and " " in folded_term:
-            parts = [re.escape(part) for part in folded_term.split(" ")]
-            pattern = re.compile(r"[\s\u00a0]+".join(parts))
-            for match in pattern.finditer(folded_text):
-                f_start, f_end = match.span()
-                orig_start = offsets[f_start][0]
-                orig_end = offsets[f_end - 1][1]
-                if require_boundaries and not _has_safe_boundaries(text, orig_start, orig_end):
-                    continue
-                raw = text[orig_start:orig_end]
-                if _is_whitelisted(raw, whitelist_folded):
-                    continue
-                if not _spans_overlap(orig_start, orig_end, occupied):
-                    found.append(
-                        Detection(category, orig_start, orig_end, raw, explicit_alias, source)
-                    )
-                    occupied.append((orig_start, orig_end))
-        else:
-            search_from = 0
-            while True:
-                pos = folded_text.find(folded_term, search_from)
-                if pos == -1:
-                    break
-                f_end = pos + len(folded_term)
-                orig_start = offsets[pos][0]
-                orig_end = offsets[f_end - 1][1]
-                raw = text[orig_start:orig_end]
-                if (
-                    (not require_boundaries or _has_safe_boundaries(text, orig_start, orig_end))
-                    and not _is_whitelisted(raw, whitelist_folded)
-                    and not _spans_overlap(orig_start, orig_end, occupied)
-                ):
-                    found.append(
-                        Detection(category, orig_start, orig_end, raw, explicit_alias, source)
-                    )
-                    occupied.append((orig_start, orig_end))
-                search_from = f_end
+        for f_start, f_end in _iter_term_match_spans(
+            folded_text, folded_term, allow_whitespace_flex=allow_whitespace_flex
+        ):
+            orig_start = offsets[f_start][0]
+            orig_end = offsets[f_end - 1][1]
+            if require_boundaries and not _has_safe_boundaries(text, orig_start, orig_end):
+                continue
+            raw = text[orig_start:orig_end]
+            if _is_whitelisted(raw, whitelist_folded) or _spans_overlap(
+                orig_start, orig_end, occupied
+            ):
+                continue
+            found.append(Detection(category, orig_start, orig_end, raw, explicit_alias, source))
+            occupied.append((orig_start, orig_end))
 
 
 def _is_dated_invoice_no_not_mersis(text: str, start: int, end: int) -> bool:
@@ -257,6 +253,83 @@ def _add_entity_matches(
         occupied.append((start, end))
 
 
+def _collect_ner_terms(
+    rules: AnonRules,
+    active_profile: ProfileConfig,
+) -> list[tuple[str, str, str]]:
+    ner_terms: list[tuple[str, str, str]] = []
+    for comp in rules.ner_companies:
+        c_clean = comp.strip()
+        if c_clean and not is_non_entity_company(c_clean, profile=active_profile):
+            ner_terms.append(("FIRMA", c_clean, ""))
+    for person in rules.ner_persons:
+        p_clean = person.strip()
+        if p_clean and not is_stopword_or_company_like_person(p_clean, profile=active_profile):
+            ner_terms.append(("KISI", p_clean, ""))
+    ner_terms.sort(key=lambda item: (-len(item[1]), item[0], item[1]))
+    return ner_terms
+
+
+def _collect_mapper_known_terms(
+    mapper: AnonMapper,
+    active_profile: ProfileConfig,
+) -> list[tuple[str, str, str]]:
+    known_terms: list[tuple[str, str, str]] = []
+    for cat, term, alias in mapper.iter_known_terms(("KISI", "FIRMA")):
+        t_clean = term.strip()
+        if (
+            cat == "KISI"
+            and len(t_clean) >= 4
+            and (" " in t_clean or len(t_clean) >= 6)
+            and not is_stopword_or_company_like_person(t_clean, profile=active_profile)
+        ):
+            known_terms.append(("KISI", t_clean, alias))
+        elif (
+            cat == "FIRMA"
+            and len(t_clean) >= 5
+            and not is_non_entity_company(t_clean, profile=active_profile)
+        ):
+            known_terms.append(("FIRMA", t_clean, alias))
+    known_terms.sort(key=lambda item: (-len(item[1]), item[0], item[1]))
+    return known_terms
+
+
+def _detect_structured_patterns(
+    text: str,
+    rules: AnonRules,
+    active_profile: ProfileConfig,
+    whitelist_folded: set[str],
+    occupied: list[tuple[int, int]],
+    found: list[Detection],
+) -> None:
+    det = rules.detectors
+
+    def _plate_validator(value: str) -> bool:
+        return is_valid_tr_plate(value, active_profile.plate_false_positive_codes)
+
+    specs = (
+        (det.iban, _IBAN_RE, "IBAN", is_valid_tr_iban, "checksum"),
+        (det.email, _EMAIL_RE, "EPOSTA", None, "regex"),
+        (det.mersis, _MERSIS_RE, "MERSIS", None, "regex"),
+        (det.phone, _PHONE_RE, "TEL", None, "regex"),
+        (det.tckn, _TCKN_RE, "TCKN", is_valid_tckn, "checksum"),
+        (det.vkn, _VKN_RE, "VKN", is_valid_vkn, "checksum"),
+        (det.enable_plate, _TR_PLATE_RE, "PLAKA", _plate_validator, "regex"),
+    )
+    for enabled, pattern, category, validator, src_tag in specs:
+        if enabled:
+            _add_regex_matches(
+                text,
+                pattern,
+                category,
+                validator,
+                whitelist_folded,
+                occupied,
+                found,
+                source=src_tag,
+            )
+
+
 def detect_sensitive_spans(
     text: str,
     rules: AnonRules,
@@ -296,35 +369,10 @@ def detect_sensitive_spans(
     )
 
     # 2. Structured regex/checksum detectors (PLAKA runs after ID/bank/phone patterns)
-    det = rules.detectors
-
-    def _plate_validator(value: str) -> bool:
-        return is_valid_tr_plate(value, active_profile.plate_false_positive_codes)
-
-    specs = (
-        (det.iban, _IBAN_RE, "IBAN", is_valid_tr_iban, "checksum"),
-        (det.email, _EMAIL_RE, "EPOSTA", None, "regex"),
-        (det.mersis, _MERSIS_RE, "MERSIS", None, "regex"),
-        (det.phone, _PHONE_RE, "TEL", None, "regex"),
-        (det.tckn, _TCKN_RE, "TCKN", is_valid_tckn, "checksum"),
-        (det.vkn, _VKN_RE, "VKN", is_valid_vkn, "checksum"),
-        (det.enable_plate, _TR_PLATE_RE, "PLAKA", _plate_validator, "regex"),
-    )
-    for enabled, pattern, category, validator, src_tag in specs:
-        if enabled:
-            _add_regex_matches(
-                text,
-                pattern,
-                category,
-                validator,
-                whitelist_folded,
-                occupied,
-                found,
-                source=src_tag,
-            )
+    _detect_structured_patterns(text, rules, active_profile, whitelist_folded, occupied, found)
 
     # 3. Automatic company title extractor
-    if det.detect_companies:
+    if rules.detectors.detect_companies:
         _add_entity_matches(
             extract_company_spans(text, profile=active_profile),
             "FIRMA",
@@ -336,21 +384,11 @@ def detect_sensitive_spans(
 
     # 4. Optional NER / Pass-1 entities (companies before persons, filtered strictly)
     if rules.ner_companies or rules.ner_persons:
-        ner_terms: list[tuple[str, str, str]] = []
-        for comp in rules.ner_companies:
-            c_clean = comp.strip()
-            if c_clean and not is_non_entity_company(c_clean, profile=active_profile):
-                ner_terms.append(("FIRMA", c_clean, ""))
-        for person in rules.ner_persons:
-            p_clean = person.strip()
-            if p_clean and not is_stopword_or_company_like_person(p_clean, profile=active_profile):
-                ner_terms.append(("KISI", p_clean, ""))
-        ner_terms.sort(key=lambda item: (-len(item[1]), item[0], item[1]))
         _add_term_list_matches(
             text,
             folded_text,
             offsets,
-            ner_terms,
+            _collect_ner_terms(rules, active_profile),
             whitelist_folded,
             occupied,
             found,
@@ -360,24 +398,8 @@ def detect_sensitive_spans(
 
     # 4b. Cross-sheet / cross-file known FIRMA & KISI entries from mapper (incl. --map-file)
     if mapper is not None:
-        known_terms: list[tuple[str, str, str]] = []
-        for cat, term, alias in mapper.iter_known_terms(("KISI", "FIRMA")):
-            t_clean = term.strip()
-            if cat == "KISI":
-                if (
-                    len(t_clean) >= 4
-                    and (" " in t_clean or len(t_clean) >= 6)
-                    and not is_stopword_or_company_like_person(t_clean, profile=active_profile)
-                ):
-                    known_terms.append(("KISI", t_clean, alias))
-            elif (
-                cat == "FIRMA"
-                and len(t_clean) >= 5
-                and not is_non_entity_company(t_clean, profile=active_profile)
-            ):
-                known_terms.append(("FIRMA", t_clean, alias))
+        known_terms = _collect_mapper_known_terms(mapper, active_profile)
         if known_terms:
-            known_terms.sort(key=lambda item: (-len(item[1]), item[0], item[1]))
             _add_term_list_matches(
                 text,
                 folded_text,
@@ -391,7 +413,7 @@ def detect_sensitive_spans(
             )
 
     # 5. Automatic person name extractor (labeled first, aggressive mode opt-in)
-    if det.detect_persons:
+    if rules.detectors.detect_persons:
         _add_entity_matches(
             extract_labeled_person_spans(text, profile=active_profile),
             "KISI",

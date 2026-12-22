@@ -13,7 +13,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from . import __version__
-from .config import load_profile, load_rules
+from .config import AnonRules, ProfileConfig, load_profile, load_rules
 from .mapper import AnonMapper, AnonResult
 from .ollama_ner import DEFAULT_OLLAMA_TIMEOUT, DEFAULT_OLLAMA_URL, OllamaError
 from .pdf_anon import anonymize_pdf
@@ -134,6 +134,94 @@ def _is_temp_or_output(path: Path) -> bool:
     return path.name.startswith("~$") or path.stem.endswith("_anon")
 
 
+def _is_scannable_entry(path: Path) -> bool:
+    if not path.is_file() or path.name.startswith("~$"):
+        return False
+    suffix = path.suffix.lower()
+    return suffix == _LEGACY_XLS_SUFFIX or (
+        suffix in _SUPPORTED_SUFFIXES and not _is_temp_or_output(path)
+    )
+
+
+def _scan_directory(directory: Path) -> list[tuple[Path, bool]]:
+    return [
+        (entry, False)
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name.casefold())
+        if _is_scannable_entry(entry)
+    ]
+
+
+def _expand_raw_input(raw: str) -> tuple[list[tuple[Path, bool]], bool]:
+    path = Path(raw)
+    if path.exists():
+        if path.is_dir():
+            return _scan_directory(path), True
+        return [(path, True)], False
+    if not _has_glob_pattern(raw):
+        raise FileNotFoundError(f"Giriş bulunamadı: {raw}")
+
+    matches = sorted(glob.glob(raw))
+    if not matches:
+        raise FileNotFoundError(f"Glob deseniyle eşleşen dosya bulunamadı: {raw}")
+
+    entries: list[tuple[Path, bool]] = []
+    saw_directory = False
+    for match_str in matches:
+        match_path = Path(match_str)
+        if match_path.is_dir():
+            saw_directory = True
+            entries.extend(_scan_directory(match_path))
+        elif _is_scannable_entry(match_path):
+            entries.append((match_path, False))
+    return entries, saw_directory
+
+
+def _classify_candidate(
+    path: Path,
+    *,
+    explicit: bool,
+) -> tuple[Path, list[str]] | AnonResult | None:
+    suffix = path.suffix.lower()
+    if suffix == _LEGACY_XLS_SUFFIX:
+        return AnonResult(
+            source_path=path,
+            output_path=path,
+            status="Atlandı",
+            warnings=[_LEGACY_XLS_WARNING],
+        )
+    if suffix not in _SUPPORTED_SUFFIXES:
+        if explicit:
+            raise ValueError(
+                f"Desteklenmeyen dosya türü: {path.suffix or '(uzantısız)'} "
+                "(.pdf / .xlsx / .xlsm beklenir)"
+            )
+        return None
+    if path.stem.endswith("_anon"):
+        if not explicit:
+            return None
+        return (
+            path,
+            ["Dosya zaten '_anon' son ekine sahip; doğrudan istendiği için işlendi."],
+        )
+    return (path, [])
+
+
+def _build_jobs(
+    candidates: list[tuple[Path, list[str]]],
+    output: Path | None,
+    output_dir: Path | None,
+    *,
+    dry_run: bool,
+) -> list[tuple[Path, Path, list[str]]]:
+    jobs: list[tuple[Path, Path, list[str]]] = []
+    for src, init_warnings in candidates:
+        dst = output if output is not None else _default_output_path(src, output_dir)
+        if not dry_run and dst.resolve() == src.resolve():
+            raise ValueError(f"Kaynak dosyanın üzerine yazılamaz: {src}")
+        jobs.append((src, dst, init_warnings))
+    return jobs
+
+
 def _resolve_inputs(
     raw_inputs: list[str],
     output: Path | None,
@@ -146,96 +234,32 @@ def _resolve_inputs(
         raise ValueError("-o/--output ve --output-dir birlikte kullanılamaz.")
 
     seen_resolved: set[Path] = set()
-    candidates: list[tuple[Path, bool, list[str]]] = []  # (path, is_explicit, initial_warnings)
+    candidates: list[tuple[Path, list[str]]] = []
     skipped_results: list[AnonResult] = []
     saw_directory = False
 
-    def _add_candidate(path: Path, *, explicit: bool) -> None:
-        resolved = path.resolve()
-        if resolved in seen_resolved:
-            return
-        seen_resolved.add(resolved)
-        suffix = path.suffix.lower()
-        if suffix == _LEGACY_XLS_SUFFIX:
-            skipped_results.append(
-                AnonResult(
-                    source_path=path,
-                    output_path=path,
-                    status="Atlandı",
-                    warnings=[_LEGACY_XLS_WARNING],
-                )
-            )
-            return
-        if suffix not in _SUPPORTED_SUFFIXES:
-            if explicit:
-                raise ValueError(
-                    f"Desteklenmeyen dosya türü: {path.suffix or '(uzantısız)'} "
-                    "(.pdf / .xlsx / .xlsm beklenir)"
-                )
-            return
-        init_warnings: list[str] = []
-        if path.stem.endswith("_anon"):
-            if explicit:
-                init_warnings.append(
-                    "Dosya zaten '_anon' son ekine sahip; doğrudan istendiği için işlendi."
-                )
-            else:
-                return
-        candidates.append((path, explicit, init_warnings))
-
-    def _scan_directory(directory: Path) -> None:
-        nonlocal saw_directory
-        saw_directory = True
-        for entry in sorted(directory.iterdir(), key=lambda p: p.name.casefold()):
-            if not entry.is_file() or entry.name.startswith("~$"):
-                continue
-            suffix = entry.suffix.lower()
-            if suffix == _LEGACY_XLS_SUFFIX or (
-                suffix in _SUPPORTED_SUFFIXES and not _is_temp_or_output(entry)
-            ):
-                _add_candidate(entry, explicit=False)
-
     for raw in raw_inputs:
-        path = Path(raw)
-        if path.exists():
-            if path.is_dir():
-                _scan_directory(path)
-            else:
-                _add_candidate(path, explicit=True)
-        elif _has_glob_pattern(raw):
-            matches = sorted(glob.glob(raw))
-            if not matches:
-                raise FileNotFoundError(f"Glob deseniyle eşleşen dosya bulunamadı: {raw}")
-            for match_str in matches:
-                match_path = Path(match_str)
-                if match_path.is_dir():
-                    _scan_directory(match_path)
-                elif match_path.is_file() and not match_path.name.startswith("~$"):
-                    suffix = match_path.suffix.lower()
-                    if suffix == _LEGACY_XLS_SUFFIX or (
-                        suffix in _SUPPORTED_SUFFIXES and not match_path.stem.endswith("_anon")
-                    ):
-                        _add_candidate(match_path, explicit=False)
-        else:
-            raise FileNotFoundError(f"Giriş bulunamadı: {raw}")
+        entries, is_dir = _expand_raw_input(raw)
+        saw_directory = saw_directory or is_dir
+        for path, explicit in entries:
+            resolved = path.resolve()
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            classified = _classify_candidate(path, explicit=explicit)
+            if isinstance(classified, AnonResult):
+                skipped_results.append(classified)
+            elif classified is not None:
+                candidates.append(classified)
 
     if not candidates and not skipped_results:
         raise ValueError("İşlenecek .pdf, .xlsx veya .xlsm dosyası bulunamadı.")
-
     if output is not None and (saw_directory or len(candidates) > 1):
         raise ValueError(
             "Birden fazla dosya veya klasör girişinde -o/--output kullanılamaz; "
             "lütfen --output-dir kullanın."
         )
-
-    jobs: list[tuple[Path, Path, list[str]]] = []
-    for src, _explicit, init_warnings in candidates:
-        dst = output if output is not None else _default_output_path(src, output_dir)
-        if not dry_run and dst.resolve() == src.resolve():
-            raise ValueError(f"Kaynak dosyanın üzerine yazılamaz: {src}")
-        jobs.append((src, dst, init_warnings))
-
-    return jobs, skipped_results
+    return _build_jobs(candidates, output, output_dir, dry_run=dry_run), skipped_results
 
 
 def _render_dry_run_details(console: Console, results: list[AnonResult]) -> None:
@@ -378,32 +402,100 @@ def _render_summary(console: Console, results: list[AnonResult], *, dry_run: boo
         )
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    console = Console()
-
-    try:
-        scale_factor = _parse_scale(args.scale_amounts)
-        if args.rules is not None and not args.rules.is_file():
-            console.print(
-                f"[yellow]Uyarı:[/yellow] Kural dosyası bulunamadı ({args.rules}); "
-                "sıfır ayarlı otomatik tespit ile devam ediliyor."
-            )
-        rules = load_rules(args.rules)
-        active_profile = load_profile(args.profile)
-        if args.aggressive_names:
-            rules.aggressive_names = True
-        mapper = AnonMapper.load(args.map_file) if args.map_file is not None else AnonMapper()
-        jobs, skipped_results = _resolve_inputs(
-            args.inputs,
-            args.output,
-            args.output_dir,
+def _run_single_job(
+    src: Path,
+    dst: Path,
+    *,
+    rules: AnonRules,
+    mapper: AnonMapper,
+    profile: ProfileConfig,
+    args: argparse.Namespace,
+    scale_factor: Decimal | None,
+    active_model: str | None,
+) -> AnonResult:
+    if src.suffix.lower() == ".pdf":
+        return anonymize_pdf(
+            src,
+            dst,
+            rules,
+            mapper,
             dry_run=args.dry_run,
+            ollama_model=active_model,
+            ollama_url=args.ollama_url,
+            ollama_timeout=args.ollama_timeout,
+            profile=profile,
         )
-    except Exception as exc:
-        console.print(f"[bold red]Hata:[/bold red] {exc}")
-        return 1
+    return anonymize_xlsx(
+        src,
+        dst,
+        rules,
+        mapper,
+        scale_amounts=scale_factor,
+        dry_run=args.dry_run,
+        ollama_model=active_model,
+        ollama_url=args.ollama_url,
+        ollama_timeout=args.ollama_timeout,
+        profile=profile,
+    )
 
+
+def _save_mapping_if_needed(
+    console: Console,
+    args: argparse.Namespace,
+    mapper: AnonMapper,
+    results: list[AnonResult],
+) -> bool:
+    if args.dry_run or args.map_file is None or not any(r.status == "İşlendi" for r in results):
+        return False
+    try:
+        mapper.save(args.map_file)
+    except Exception as exc:
+        console.print(f"[bold red]Hata:[/bold red] Eşleme dosyası yazılamadı: {exc}")
+        return True
+    return False
+
+
+def _load_cli_runtime(
+    args: argparse.Namespace,
+    console: Console,
+) -> tuple[
+    Decimal | None,
+    AnonRules,
+    ProfileConfig,
+    AnonMapper,
+    list[tuple[Path, Path, list[str]]],
+    list[AnonResult],
+]:
+    scale_factor = _parse_scale(args.scale_amounts)
+    if args.rules is not None and not args.rules.is_file():
+        console.print(
+            f"[yellow]Uyarı:[/yellow] Kural dosyası bulunamadı ({args.rules}); "
+            "sıfır ayarlı otomatik tespit ile devam ediliyor."
+        )
+    rules = load_rules(args.rules)
+    active_profile = load_profile(args.profile)
+    if args.aggressive_names:
+        rules.aggressive_names = True
+    mapper = AnonMapper.load(args.map_file) if args.map_file is not None else AnonMapper()
+    jobs, skipped_results = _resolve_inputs(
+        args.inputs,
+        args.output,
+        args.output_dir,
+        dry_run=args.dry_run,
+    )
+    return scale_factor, rules, active_profile, mapper, jobs, skipped_results
+
+
+def _execute_jobs(
+    console: Console,
+    args: argparse.Namespace,
+    jobs: list[tuple[Path, Path, list[str]]],
+    *,
+    rules: AnonRules,
+    mapper: AnonMapper,
+    profile: ProfileConfig,
+    scale_factor: Decimal | None,
+) -> tuple[list[AnonResult], bool]:
     results: list[AnonResult] = []
     has_errors = False
     ollama_disabled_reason: str | None = None
@@ -414,31 +506,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.ollama_model and ollama_disabled_reason is not None:
             extra_warnings.append("Ollama devre dışı bırakıldı (önceki hata nedeniyle)")
         try:
-            if src.suffix.lower() == ".pdf":
-                res = anonymize_pdf(
-                    src,
-                    dst,
-                    rules,
-                    mapper,
-                    dry_run=args.dry_run,
-                    ollama_model=active_model,
-                    ollama_url=args.ollama_url,
-                    ollama_timeout=args.ollama_timeout,
-                    profile=active_profile,
-                )
-            else:
-                res = anonymize_xlsx(
-                    src,
-                    dst,
-                    rules,
-                    mapper,
-                    scale_amounts=scale_factor,
-                    dry_run=args.dry_run,
-                    ollama_model=active_model,
-                    ollama_url=args.ollama_url,
-                    ollama_timeout=args.ollama_timeout,
-                    profile=active_profile,
-                )
+            res = _run_single_job(
+                src,
+                dst,
+                rules=rules,
+                mapper=mapper,
+                profile=profile,
+                args=args,
+                scale_factor=scale_factor,
+                active_model=active_model,
+            )
             if extra_warnings:
                 res.warnings = [*extra_warnings, *res.warnings]
             results.append(res)
@@ -468,19 +545,33 @@ def main(argv: list[str] | None = None) -> int:
                     warnings=[*extra_warnings, str(exc)],
                 )
             )
+    return results, has_errors
 
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    console = Console()
+
+    try:
+        scale_factor, rules, active_profile, mapper, jobs, skipped_results = _load_cli_runtime(
+            args, console
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Hata:[/bold red] {exc}")
+        return 1
+
+    results, has_errors = _execute_jobs(
+        console,
+        args,
+        jobs,
+        rules=rules,
+        mapper=mapper,
+        profile=active_profile,
+        scale_factor=scale_factor,
+    )
     results.extend(skipped_results)
-
-    if (
-        not args.dry_run
-        and args.map_file is not None
-        and any(r.status == "İşlendi" for r in results)
-    ):
-        try:
-            mapper.save(args.map_file)
-        except Exception as exc:
-            console.print(f"[bold red]Hata:[/bold red] Eşleme dosyası yazılamadı: {exc}")
-            has_errors = True
+    if _save_mapping_if_needed(console, args, mapper, results):
+        has_errors = True
 
     if args.dry_run:
         _render_dry_run_details(console, results)

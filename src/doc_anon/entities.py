@@ -556,20 +556,15 @@ def _dedupe_longest(items: list[tuple[int, int, str]]) -> list[tuple[int, int, s
     return accepted
 
 
-def extract_company_spans(
+def _find_merged_suffix_spans(
     text: str,
-    profile: ProfileConfig | None = None,
-) -> list[tuple[int, int, str]]:
-    """Detect Turkish & international company names (dot-chained, truncated, 2-line wrapped)."""
-    if not text:
-        return []
-    prof = _resolve_profile(profile)
+    folded: str,
+    spans: list[tuple[int, int]],
+    prof: ProfileConfig,
+) -> list[tuple[int, int]]:
     suffix_re = _compile_legal_suffix_re(prof.legal_suffix_regex)
     upper_re = _compile_upper_dotless_re(prof.upper_dotless_suffix_regex)
     if suffix_re is None and upper_re is None:
-        return []
-    folded, spans = _fold_preserving_length(text)
-    if not folded:
         return []
 
     suffix_spans: list[tuple[int, int]] = (
@@ -596,106 +591,148 @@ def extract_company_spans(
                 merged[-1] = (merged[-1][0], e)
                 continue
         merged.append((s, e))
+    return merged
+
+
+def _can_cross_newline_for_company(
+    tm: re.Match[str],
+    same_line_before: str,
+    prof: ProfileConfig,
+) -> bool:
+    tok_low = tr_ascii_fold(tm.group(0).strip(".,;:|()[]{}"))
+    is_heading = tok_low in prof.geo_month_day_words and tok_low not in _COMPANY_CONTINUATION_TAIL
+    if tok_low in _TERMINAL_LEGAL_TOKENS or is_heading:
+        return False
+    return (not same_line_before and tm.group(0)[:1].isupper()) or (
+        tok_low in _COMPANY_CONTINUATION_TAIL
+    )
+
+
+def _match_inline_delim_token(
+    orig_prefix: str,
+    tm: re.Match[str],
+    check: str,
+) -> re.Match[str] | None:
+    raw_tok = tm.group(0)
+    if ":" in check or ";" in check or "|" in check:
+        after = re.split(r"[:;|]", check)[-1].strip()
+        if after and _token_looks_company_body(after):
+            sep = max(raw_tok.rfind(":"), raw_tok.rfind(";"), raw_tok.rfind("|"))
+            sub = tm.start() + sep + 1
+            while sub < tm.end() and orig_prefix[sub].isspace():
+                sub += 1
+            return _TOKEN_RE.match(orig_prefix, sub)
+        return None
+    for prefix_re in (DATE_DOC_PREFIX_RE, _SHORT_DOC_PREFIX_RE, _LEADING_NUMBER_PREFIX_RE):
+        if pm := prefix_re.match(check):
+            after = check[pm.end() :]
+            if after and _token_looks_company_body(after):
+                sub = tm.start() + (len(raw_tok) - len(check)) + pm.end()
+                return _TOKEN_RE.match(orig_prefix, sub)
+            return None
+    return None
+
+
+def _has_inline_delim_or_prefix(check: str) -> bool:
+    if ":" in check or ";" in check or "|" in check:
+        return True
+    return any(
+        prefix_re.match(check)
+        for prefix_re in (DATE_DOC_PREFIX_RE, _SHORT_DOC_PREFIX_RE, _LEADING_NUMBER_PREFIX_RE)
+    )
+
+
+def _trim_company_head_tokens(collected: list[re.Match[str]]) -> list[re.Match[str]]:
+    while collected:
+        head = collected[0].group(0).strip(" ,;:|()[]{}<>\"'-–—")
+        head_low = tr_ascii_fold(head.rstrip("."))
+        keep_brand = head.isupper() and head_low in ("bir", "bu", "su", "o", "da", "de")
+        if not head or head in ("&", "-") or (head_low in _LEADING_GLUE_WORDS and not keep_brand):
+            collected.pop(0)
+        else:
+            break
+    return collected
+
+
+def _is_company_stop_token(raw_tok: str, check: str) -> bool:
+    return (
+        raw_tok.endswith((":", ";", "|", "—", "–"))
+        or not check
+        or _ends_with_sentence_punct(check)
+        or tr_ascii_fold(check.strip(".,;:|()[]{}\"'")) in _BOUNDARY_WORDS
+    )
+
+
+def _collect_company_prefix_tokens(
+    orig_prefix: str,
+    same_line_before: str,
+    prof: ProfileConfig,
+) -> list[re.Match[str]]:
+    collected: list[re.Match[str]] = []
+    last_end = len(orig_prefix)
+    crossed_nl = False
+
+    for tm in reversed(list(_TOKEN_RE.finditer(orig_prefix))):
+        if len(collected) >= 18:
+            break
+        gap = orig_prefix[tm.end() : last_end]
+        if re.search(r"[:;|\t\r]|--", gap) or gap.count("\n") >= 2:
+            break
+        if "\n" in gap:
+            if crossed_nl or not _can_cross_newline_for_company(tm, same_line_before, prof):
+                break
+            crossed_nl = True
+
+        raw_tok = tm.group(0)
+        check = raw_tok.lstrip("([{")
+        if _is_company_stop_token(raw_tok, check):
+            break
+        if _has_inline_delim_or_prefix(check):
+            if sub_match := _match_inline_delim_token(orig_prefix, tm, check):
+                collected.append(sub_match)
+            break
+        if not _token_looks_company_body(check):
+            break
+        collected.append(tm)
+        last_end = tm.start()
+        if raw_tok.startswith(("(", "[", "{")):
+            break
+
+    collected.reverse()
+    return _trim_company_head_tokens(collected)
+
+
+def extract_company_spans(
+    text: str,
+    profile: ProfileConfig | None = None,
+) -> list[tuple[int, int, str]]:
+    """Detect Turkish & international company names (dot-chained, truncated, 2-line wrapped)."""
+    if not text:
+        return []
+    prof = _resolve_profile(profile)
+    folded, spans = _fold_preserving_length(text)
+    if not folded:
+        return []
+    merged = _find_merged_suffix_spans(text, folded, spans, prof)
+    if not merged:
+        return []
 
     results: list[tuple[int, int, str]] = []
     for suf_start, suf_end in merged:
         win = max(0, suf_start - 260)
         while win > 0 and not folded[win - 1].isspace():
             win -= 1
-        prefix_folded = folded[win:suf_start]
         prefix_orig_start = spans[win][0] if win < len(spans) else 0
         suf_orig_start = spans[suf_start][0]
         suf_orig_end = spans[suf_end - 1][1]
         same_line_before = folded[
-            suf_start - len(prefix_folded.split("\n")[-1]) : suf_start
+            suf_start - len(folded[win:suf_start].split("\n")[-1]) : suf_start
         ].strip()
-
-        orig_prefix = text[prefix_orig_start:suf_orig_start]
-        tokens = list(_TOKEN_RE.finditer(orig_prefix))
-        collected: list[re.Match[str]] = []
-        last_end = len(orig_prefix)
-        crossed_nl = False
-
-        for tm in reversed(tokens):
-            if len(collected) >= 18:
-                break
-            gap = orig_prefix[tm.end() : last_end]
-            if re.search(r"[:;|\t\r]|--", gap) or gap.count("\n") >= 2:
-                break
-            if "\n" in gap:
-                if crossed_nl:
-                    break
-                tok_low = tr_ascii_fold(tm.group(0).strip(".,;:|()[]{}"))
-                is_heading = (
-                    tok_low in prof.geo_month_day_words
-                    and tok_low not in _COMPANY_CONTINUATION_TAIL
-                )
-                if (
-                    tok_low in _TERMINAL_LEGAL_TOKENS
-                    or is_heading
-                    or not (
-                        (not same_line_before and tm.group(0)[:1].isupper())
-                        or tok_low in _COMPANY_CONTINUATION_TAIL
-                    )
-                ):
-                    break
-                crossed_nl = True
-
-            raw_tok = tm.group(0)
-            if raw_tok.endswith((":", ";", "|", "—", "–")):
-                break
-            check = raw_tok.lstrip("([{")
-            if not check or _ends_with_sentence_punct(check):
-                break
-            tok_folded = tr_ascii_fold(check.strip(".,;:|()[]{}\"'"))
-            if tok_folded in _BOUNDARY_WORDS:
-                break
-
-            if ":" in check or ";" in check or "|" in check:
-                after = re.split(r"[:;|]", check)[-1].strip()
-                if after and _token_looks_company_body(after):
-                    sep = max(raw_tok.rfind(":"), raw_tok.rfind(";"), raw_tok.rfind("|"))
-                    sub = tm.start() + sep + 1
-                    while sub < tm.end() and orig_prefix[sub].isspace():
-                        sub += 1
-                    if m := _TOKEN_RE.match(orig_prefix, sub):
-                        collected.append(m)
-                break
-
-            for prefix_re in (DATE_DOC_PREFIX_RE, _SHORT_DOC_PREFIX_RE, _LEADING_NUMBER_PREFIX_RE):
-                if pm := prefix_re.match(check):
-                    after = check[pm.end() :]
-                    if after and _token_looks_company_body(after):
-                        sub = tm.start() + (len(raw_tok) - len(check)) + pm.end()
-                        if m := _TOKEN_RE.match(orig_prefix, sub):
-                            collected.append(m)
-                    break
-            else:
-                if not _token_looks_company_body(check):
-                    break
-                collected.append(tm)
-                last_end = tm.start()
-                if raw_tok.startswith(("(", "[", "{")):
-                    break
-                continue
-            break
-
-        collected.reverse()
-        while collected:
-            head = collected[0].group(0).strip(" ,;:|()[]{}<>\"'-–—")
-            head_low = tr_ascii_fold(head.rstrip("."))
-            keep_brand = head.isupper() and head_low in ("bir", "bu", "su", "o", "da", "de")
-            if (
-                not head
-                or head in ("&", "-")
-                or (head_low in _LEADING_GLUE_WORDS and not keep_brand)
-            ):
-                collected.pop(0)
-            else:
-                break
+        collected = _collect_company_prefix_tokens(
+            text[prefix_orig_start:suf_orig_start], same_line_before, prof
+        )
         if not collected:
             continue
-
         body_start = prefix_orig_start + collected[0].start()
         while body_start < suf_orig_start and text[body_start] in " ([{<\"'«“\t\n":
             body_start += 1
@@ -706,6 +743,18 @@ def extract_company_spans(
             results.append((body_start, suf_orig_end, span_text))
 
     return _dedupe_longest(results)
+
+
+def _trim_person_span(text: str, start: int, end: int) -> tuple[int, int, str]:
+    while start < end and text[start] in " ,()[]{}\"'«»“”":
+        start += 1
+    while end > start and text[end - 1] in " ,.;:()[]{}\"'«»“”":
+        end -= 1
+    return start, end, text[start:end]
+
+
+def _ends_person_run(raw: str, bare_len: int) -> bool:
+    return raw.endswith((",", ";", ")")) or (raw.endswith(".") and bare_len > 1)
 
 
 def _collect_name_tokens_after(
@@ -729,22 +778,19 @@ def _collect_name_tokens_after(
             break
         if tr_ascii_fold(cleaned) in _COMPANY_ONLY_TOKENS:
             return None
-        if not _NAME_WORD_ANY_RE.match(cleaned):
-            break
-        if tr_ascii_fold(cleaned.rstrip(".")) in prof.geo_month_day_words:
+        if (
+            not _NAME_WORD_ANY_RE.match(cleaned)
+            or tr_ascii_fold(cleaned.rstrip(".")) in prof.geo_month_day_words
+        ):
             break
         picked.append(tm)
-        if raw.endswith((",", ";", ")")) or (raw.endswith(".") and len(cleaned.rstrip(".")) > 1):
+        if _ends_person_run(raw, len(cleaned.rstrip("."))):
             break
     if len(picked) < 2:
         return None
-    s = start_pos + picked[0].start()
-    while s < start_pos + picked[0].end() and text[s] in " ,()[]{}\"'«»“”":
-        s += 1
-    e = start_pos + picked[-1].end()
-    while e > s and text[e - 1] in " ,.;:()[]{}\"'«»“”":
-        e -= 1
-    cand = text[s:e]
+    s, e, cand = _trim_person_span(
+        text, start_pos + picked[0].start(), start_pos + picked[-1].end()
+    )
     return (s, e, cand) if is_valid_person_candidate(cand, profile=prof) else None
 
 
@@ -763,6 +809,59 @@ def extract_labeled_person_spans(
     return _dedupe_longest(found)
 
 
+def _classify_person_token_mode(raw: str, stop_tokens: frozenset[str]) -> str:
+    cleaned = raw.strip(" ,()[]{}\"'«»“”")
+    bare = cleaned.rstrip(".")
+    if (
+        re.search(r"[:;|/\\@=<>]", raw)
+        or not cleaned
+        or any(ch.isdigit() for ch in cleaned)
+        or (len(bare) < 2 and not (len(bare) == 1 and cleaned.endswith(".")))
+        or tr_ascii_fold(bare) in stop_tokens
+        or tr_ascii_fold(cleaned) in _COMPANY_ONLY_TOKENS
+    ):
+        return ""
+    if _NAME_WORD_TITLE_RE.match(cleaned) and not cleaned.isupper():
+        return "title"
+    if _NAME_WORD_UPPER_RE.match(cleaned):
+        return "upper"
+    return ""
+
+
+def _scan_aggressive_line(
+    text: str,
+    line: str,
+    offset: int,
+    stop_tokens: frozenset[str],
+    prof: ProfileConfig,
+) -> list[tuple[int, int, str]]:
+    tokens = list(_TOKEN_RE.finditer(line.rstrip("\r\n")))
+    found: list[tuple[int, int, str]] = []
+    i = 0
+    while i < len(tokens):
+        run: list[re.Match[str]] = []
+        mode: str | None = None
+        j = i
+        while j < len(tokens) and len(run) < 4:
+            raw = tokens[j].group(0)
+            tok_mode = _classify_person_token_mode(raw, stop_tokens)
+            if not tok_mode or (mode is not None and mode != tok_mode):
+                break
+            mode = tok_mode
+            run.append(tokens[j])
+            j += 1
+            if _ends_person_run(raw, len(raw.strip(" ,()[]{}\"'«»“”").rstrip("."))):
+                break
+        if len(run) >= 2:
+            s, e, cand = _trim_person_span(text, offset + run[0].start(), offset + run[-1].end())
+            if is_valid_person_candidate(cand, profile=prof):
+                found.append((s, e, cand))
+            i = j
+        else:
+            i += 1
+    return found
+
+
 def extract_aggressive_person_spans(
     text: str,
     profile: ProfileConfig | None = None,
@@ -776,50 +875,6 @@ def extract_aggressive_person_spans(
     found: list[tuple[int, int, str]] = []
     offset = 0
     for line in text.splitlines(keepends=True):
-        tokens = list(_TOKEN_RE.finditer(line.rstrip("\r\n")))
-        i = 0
-        while i < len(tokens):
-            run: list[re.Match[str]] = []
-            mode: str | None = None
-            j = i
-            while j < len(tokens) and len(run) < 4:
-                raw = tokens[j].group(0)
-                cleaned = raw.strip(" ,()[]{}\"'«»“”")
-                bare = cleaned.rstrip(".")
-                if (
-                    re.search(r"[:;|/\\@=<>]", raw)
-                    or not cleaned
-                    or any(ch.isdigit() for ch in cleaned)
-                    or (len(bare) < 2 and not (len(bare) == 1 and cleaned.endswith(".")))
-                    or tr_ascii_fold(bare) in stop_tokens
-                    or tr_ascii_fold(cleaned) in _COMPANY_ONLY_TOKENS
-                ):
-                    break
-                tok_mode = (
-                    "title"
-                    if _NAME_WORD_TITLE_RE.match(cleaned) and not cleaned.isupper()
-                    else "upper"
-                    if _NAME_WORD_UPPER_RE.match(cleaned)
-                    else ""
-                )
-                if not tok_mode or (mode is not None and mode != tok_mode):
-                    break
-                mode = tok_mode
-                run.append(tokens[j])
-                j += 1
-                if raw.endswith((",", ";", ")")) or (raw.endswith(".") and len(bare) > 1):
-                    break
-            if len(run) >= 2:
-                s, e = offset + run[0].start(), offset + run[-1].end()
-                while s < e and text[s] in " ,()[]{}\"'«»“”":
-                    s += 1
-                while e > s and text[e - 1] in " ,.;:()[]{}\"'«»“”":
-                    e -= 1
-                cand = text[s:e]
-                if is_valid_person_candidate(cand, profile=profile):
-                    found.append((s, e, cand))
-                i = j
-            else:
-                i += 1
+        found.extend(_scan_aggressive_line(text, line, offset, stop_tokens, prof))
         offset += len(line)
     return _dedupe_longest(found)

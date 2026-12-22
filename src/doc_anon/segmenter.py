@@ -102,23 +102,29 @@ def _find_party_slash_split(raw: str, start: int, end: int, profile: ProfileConf
     return start + pos
 
 
-def _segment_content_span(
+def _wrap_trimmed_segment(raw: str, start: int, end: int, role: str) -> list[TextSegment]:
+    t_start, t_end = _trim_slice(raw, start, end)
+    out: list[TextSegment] = []
+    if t_start > start:
+        out.append(TextSegment(raw[start:t_start], start, t_start, "separator"))
+    out.append(TextSegment(raw[t_start:t_end], t_start, t_end, role))
+    if t_end < end:
+        out.append(TextSegment(raw[t_end:end], t_end, end, "separator"))
+    return out
+
+
+def _consume_leading_prefixes(
     raw: str,
     start: int,
     end: int,
     profile: ProfileConfig,
-    *,
-    force_party: bool,
-    disable_party: bool,
-) -> tuple[list[TextSegment], str | None, str | None, bool]:
-    """Segment the main content slice into ``doc_prefix``, ``party``/``body``, and ``separator``."""
+) -> tuple[list[TextSegment], int, str | None, str | None, bool]:
     out: list[TextSegment] = []
     cur = start
     voucher_type: str | None = None
     found_bucket: str | None = None
     has_einvoice = False
 
-    # Step 2: leading date + invoice/document number prefix
     slice_text = raw[cur:end]
     lead_ws = len(slice_text) - len(slice_text.lstrip())
     if lead_ws:
@@ -129,67 +135,169 @@ def _segment_content_span(
     date_match = DATE_DOC_PREFIX_RE.match(slice_text)
     if date_match is not None:
         doc_no = date_match.group(1)
-        if profile.einvoice_no_regex and re.fullmatch(
-            profile.einvoice_no_regex, doc_no, re.IGNORECASE
-        ):
-            has_einvoice = True
+        has_einvoice = bool(
+            profile.einvoice_no_regex
+            and re.fullmatch(profile.einvoice_no_regex, doc_no, re.IGNORECASE)
+        )
         p_end = cur + date_match.end()
         out.append(TextSegment(raw[cur:p_end], cur, p_end, "doc_prefix"))
         cur = p_end
         slice_text = raw[cur:end]
 
-    # Step 3: leading voucher prefix (PS / MF / SF / AF / YF)
     voucher_re = _build_voucher_prefix_re(profile)
-    if voucher_re is not None:
-        v_match = voucher_re.match(slice_text)
-        if v_match is not None:
-            voucher_type = v_match.group("vtype").upper()
-            if v_match.group("utts"):
-                found_bucket = "UTTS"
-            p_end = cur + v_match.end()
-            out.append(TextSegment(raw[cur:p_end], cur, p_end, "doc_prefix"))
-            cur = p_end
+    v_match = voucher_re.match(slice_text) if voucher_re is not None else None
+    if v_match is not None:
+        voucher_type = v_match.group("vtype").upper()
+        if v_match.group("utts"):
+            found_bucket = "UTTS"
+        p_end = cur + v_match.end()
+        out.append(TextSegment(raw[cur:p_end], cur, p_end, "doc_prefix"))
+        cur = p_end
 
-    if cur >= end:
-        return out, voucher_type, found_bucket, has_einvoice
+    return out, cur, voucher_type, found_bucket, has_einvoice
 
-    # Step 4: in-body '/' party separator (exactly two clean party sides)
+
+def _split_body_on_slash(raw: str, cur: int, end: int, slash_idx: int) -> list[TextSegment]:
+    l_start, l_end = _trim_slice(raw, cur, slash_idx)
+    r_start, r_end = _trim_slice(raw, slash_idx + 1, end)
+    out: list[TextSegment] = []
+    if l_end > l_start:
+        out.append(TextSegment(raw[l_start:l_end], l_start, l_end, "party"))
+    out.append(TextSegment(raw[l_end:r_start], l_end, r_start, "separator"))
+    if r_end > r_start:
+        out.append(TextSegment(raw[r_start:r_end], r_start, r_end, "party"))
+    if r_end < end:
+        out.append(TextSegment(raw[r_end:end], r_end, end, "separator"))
+    return out
+
+
+def _segment_body_span(
+    raw: str,
+    cur: int,
+    end: int,
+    profile: ProfileConfig,
+    *,
+    as_party: bool,
+    disable_party: bool,
+) -> list[TextSegment]:
     if not disable_party:
         slash_idx = _find_party_slash_split(raw, cur, end, profile)
         if slash_idx is not None:
-            l_start, l_end = _trim_slice(raw, cur, slash_idx)
-            r_start, r_end = _trim_slice(raw, slash_idx + 1, end)
-            # Keep separator with any adjacent spaces so offsets tile ``raw`` seamlessly
-            if l_end > l_start:
-                out.append(TextSegment(raw[l_start:l_end], l_start, l_end, "party"))
-            out.append(TextSegment(raw[l_end:r_start], l_end, r_start, "separator"))
-            if r_end > r_start:
-                out.append(TextSegment(raw[r_start:r_end], r_start, r_end, "party"))
-            if r_end < end:
-                out.append(TextSegment(raw[r_end:end], r_end, end, "separator"))
-            return out, voucher_type, found_bucket, has_einvoice
+            return _split_body_on_slash(raw, cur, end, slash_idx)
 
     body_text = raw[cur:end]
     body_stripped = body_text.strip()
     if not body_stripped:
-        out.append(TextSegment(body_text, cur, end, "separator"))
-        return out, voucher_type, found_bucket, has_einvoice
+        return [TextSegment(body_text, cur, end, "separator")]
 
     is_plate_or_hgs = bool(_TR_PLATE_LIKE_RE.search(body_stripped)) or "hgs" in _fold_norm(
         body_stripped
     )
-    role = (
-        "party"
-        if (not disable_party and (force_party or has_einvoice) and not is_plate_or_hgs)
-        else "body"
+    role = "party" if (not disable_party and as_party and not is_plate_or_hgs) else "body"
+    return _wrap_trimmed_segment(raw, cur, end, role)
+
+
+def _segment_content_span(
+    raw: str,
+    start: int,
+    end: int,
+    profile: ProfileConfig,
+    *,
+    force_party: bool,
+    disable_party: bool,
+) -> tuple[list[TextSegment], str | None, str | None, bool]:
+    """Segment the main content slice into ``doc_prefix``, ``party``/``body``, and ``separator``."""
+    out, cur, voucher_type, found_bucket, has_einvoice = _consume_leading_prefixes(
+        raw, start, end, profile
     )
-    t_start, t_end = _trim_slice(raw, cur, end)
-    if t_start > cur:
-        out.append(TextSegment(raw[cur:t_start], cur, t_start, "separator"))
-    out.append(TextSegment(raw[t_start:t_end], t_start, t_end, role))
-    if t_end < end:
-        out.append(TextSegment(raw[t_end:end], t_end, end, "separator"))
+    if cur < end:
+        out.extend(
+            _segment_body_span(
+                raw,
+                cur,
+                end,
+                profile,
+                as_party=(force_party or has_einvoice),
+                disable_party=disable_party,
+            )
+        )
     return out, voucher_type, found_bucket, has_einvoice
+
+
+def _find_pipe_bucket_state(
+    parts: list[re.Match[str]],
+    profile: ProfileConfig,
+) -> tuple[str | None, bool, int]:
+    non_sep_indices = [i for i, m in enumerate(parts) if m.group(0) != "|"]
+    bucket_tag: str | None = None
+    has_inactive = False
+    last_bucket_idx = -1
+
+    for idx in non_sep_indices:
+        seg_text = parts[idx].group(0).strip()
+        if _matches_bucket_list(seg_text, profile.bucket_tags) is not None:
+            bucket_tag = seg_text
+            last_bucket_idx = idx
+        elif _is_inactive_bucket(seg_text, profile):
+            has_inactive = True
+
+    target_idx = non_sep_indices[-1] if non_sep_indices else -1
+    if last_bucket_idx != -1 and target_idx <= last_bucket_idx:
+        target_idx = -1
+    return bucket_tag, has_inactive, target_idx
+
+
+def _segment_pipe_metadata_part(
+    raw: str,
+    start: int,
+    end: int,
+    profile: ProfileConfig,
+) -> list[TextSegment]:
+    stripped = raw[start:end].strip()
+    if ACCOUNT_CODE_RE.fullmatch(stripped):
+        return _wrap_trimmed_segment(raw, start, end, "account")
+    if _matches_bucket_list(stripped, profile.bucket_tags) is not None or _is_inactive_bucket(
+        stripped, profile
+    ):
+        return _wrap_trimmed_segment(raw, start, end, "bucket")
+    return [TextSegment(raw[start:end], start, end, "prefix")]
+
+
+def _segment_pipe_record(raw: str, profile: ProfileConfig) -> SegmentedRecord:
+    parts = list(_PIPE_PART_RE.finditer(raw))
+    bucket_tag, has_inactive, target_idx = _find_pipe_bucket_state(parts, profile)
+    segments: list[TextSegment] = []
+    voucher_type: str | None = None
+    has_einvoice = False
+
+    for idx, match in enumerate(parts):
+        s, e = match.span()
+        txt = match.group(0)
+        if txt == "|":
+            segments.append(TextSegment(txt, s, e, "separator"))
+        elif idx == target_idx and txt.strip():
+            content_segs, vtype, inline_bucket, einv = _segment_content_span(
+                raw,
+                s,
+                e,
+                profile,
+                force_party=(bucket_tag is not None),
+                disable_party=(has_inactive and bucket_tag is None),
+            )
+            segments.extend(content_segs)
+            voucher_type = vtype or voucher_type
+            bucket_tag = bucket_tag or inline_bucket
+            has_einvoice = has_einvoice or einv
+        else:
+            segments.extend(_segment_pipe_metadata_part(raw, s, e, profile))
+
+    return SegmentedRecord(
+        raw=raw,
+        segments=tuple(segments),
+        voucher_type=voucher_type,
+        bucket_tag=bucket_tag,
+        has_einvoice_prefix=has_einvoice,
+    )
 
 
 def segment_text(raw: str, profile: ProfileConfig | None = None) -> SegmentedRecord:
@@ -197,81 +305,9 @@ def segment_text(raw: str, profile: ProfileConfig | None = None) -> SegmentedRec
     active_profile = profile if profile is not None else load_profile()
     if not raw:
         return SegmentedRecord(raw=raw, segments=())
-
-    # Step 1: pipe ('|') segmentation
     if "|" in raw:
-        parts = list(_PIPE_PART_RE.finditer(raw))
-        non_sep_indices = [i for i, m in enumerate(parts) if m.group(0) != "|"]
-        bucket_tag: str | None = None
-        has_inactive_bucket = False
-        last_bucket_part_idx = -1
+        return _segment_pipe_record(raw, active_profile)
 
-        for idx in non_sep_indices:
-            seg_text = parts[idx].group(0).strip()
-            matched_tag = _matches_bucket_list(seg_text, active_profile.bucket_tags)
-            if matched_tag is not None:
-                bucket_tag = seg_text
-                last_bucket_part_idx = idx
-            elif _is_inactive_bucket(seg_text, active_profile):
-                has_inactive_bucket = True
-
-        target_part_idx = non_sep_indices[-1] if non_sep_indices else -1
-        if last_bucket_part_idx != -1 and target_part_idx <= last_bucket_part_idx:
-            target_part_idx = -1
-
-        segments: list[TextSegment] = []
-        voucher_type: str | None = None
-        has_einvoice = False
-
-        for idx, match in enumerate(parts):
-            s, e = match.span()
-            txt = match.group(0)
-            if txt == "|":
-                segments.append(TextSegment(txt, s, e, "separator"))
-                continue
-
-            stripped = txt.strip()
-            if idx == target_part_idx and stripped:
-                content_segs, vtype, inline_bucket, einv = _segment_content_span(
-                    raw,
-                    s,
-                    e,
-                    active_profile,
-                    force_party=(bucket_tag is not None),
-                    disable_party=(has_inactive_bucket and bucket_tag is None),
-                )
-                segments.extend(content_segs)
-                voucher_type = vtype or voucher_type
-                bucket_tag = bucket_tag or inline_bucket
-                has_einvoice = has_einvoice or einv
-            elif ACCOUNT_CODE_RE.fullmatch(stripped):
-                t_s, t_e = _trim_slice(raw, s, e)
-                if t_s > s:
-                    segments.append(TextSegment(raw[s:t_s], s, t_s, "separator"))
-                segments.append(TextSegment(raw[t_s:t_e], t_s, t_e, "account"))
-                if t_e < e:
-                    segments.append(TextSegment(raw[t_e:e], t_e, e, "separator"))
-            elif _matches_bucket_list(
-                stripped, active_profile.bucket_tags
-            ) is not None or _is_inactive_bucket(stripped, active_profile):
-                t_s, t_e = _trim_slice(raw, s, e)
-                if t_s > s:
-                    segments.append(TextSegment(raw[s:t_s], s, t_s, "separator"))
-                segments.append(TextSegment(raw[t_s:t_e], t_s, t_e, "bucket"))
-                if t_e < e:
-                    segments.append(TextSegment(raw[t_e:e], t_e, e, "separator"))
-            else:
-                segments.append(TextSegment(txt, s, e, "prefix"))
-
-        return SegmentedRecord(
-            raw=raw,
-            segments=tuple(segments),
-            voucher_type=voucher_type,
-            bucket_tag=bucket_tag,
-            has_einvoice_prefix=has_einvoice,
-        )
-
-    # Non-pipe single text line / cell
     segs, voucher_type, bucket_tag, has_einvoice = _segment_content_span(
         raw,
         0,
