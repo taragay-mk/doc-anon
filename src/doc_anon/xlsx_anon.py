@@ -55,7 +55,7 @@ def _should_scale_cell(value: object, number_format: str | None) -> bool:
         return False
     if isinstance(value, int) and 1990 <= value <= 2050:
         return False
-    if extract_id_from_value(value) is not None:
+    if extract_id_from_value(value, number_format=number_format) is not None:
         return False
     return not _is_date_or_percent_format(number_format)
 
@@ -180,10 +180,16 @@ def _collect_workbook_table_entities(
     seen_p: set[str] = set()
 
     for ws in wb.worksheets:
-        rows = [[cell.value for cell in row] for row in ws.iter_rows()]
+        row_cells = list(ws.iter_rows())
+        rows = [[cell.value for cell in row] for row in row_cells]
+        formats = [[cell.number_format for cell in row] for row in row_cells]
         if not rows:
             continue
-        comps, pers = extract_table_party_entities(rows, whitelist=rules.whitelist)
+        comps, pers = extract_table_party_entities(
+            rows,
+            whitelist=rules.whitelist,
+            number_formats=formats,
+        )
         for c in comps:
             if c not in seen_c:
                 seen_c.add(c)
@@ -274,7 +280,7 @@ def _anonymize_sheet_cells(
                     if not dry_run and new_val != val:
                         cell.value = new_val
             elif not isinstance(val, bool) and isinstance(val, (int, float, Decimal)):
-                id_info = extract_id_from_value(val)
+                id_info = extract_id_from_value(val, number_format=cell.number_format)
                 if id_info is not None:
                     id_kind, digits = id_info
                     enabled = rules.detectors.tckn if id_kind == "TCKN" else rules.detectors.vkn

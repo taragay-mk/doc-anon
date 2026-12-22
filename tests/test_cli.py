@@ -204,3 +204,67 @@ def test_cli_ollama_ner_mocked_and_connection_error(tmp_path: Path, capsys) -> N
     assert rc_err == 1
     assert "Hata" in err_out
     assert "Ollama" in err_out
+
+
+def test_cli_narrow_and_wide_terminal_rendering_preserves_full_filenames(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import pymupdf
+    from rich.console import Console
+
+    import doc_anon.cli as cli_mod
+
+    pdf_name = "KURUMSAL_MALI_TABLO_2026_11_DETAYLI_OZET_taslak.pdf"
+    xlsx_name = "KURUMSAL_MALI_TABLO_2026_11_DETAYLI_OZET_taslak.xlsx"
+
+    pdf_path = tmp_path / pdf_name
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((50, 72), "ORNEK METAL SAN. VE TIC. A.S.", fontsize=11)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    xlsx_path = tmp_path / xlsx_name
+    _make_simple_xlsx(
+        xlsx_path,
+        "25/11/2026-SP92026001777254-Ornek Satış ve Dijital İş Servisleri A.Ş.",
+    )
+
+    legacy_xls = tmp_path / "eski_kopya.xls"
+    legacy_xls.write_bytes(b"LEGACY")
+
+    empty_xlsx = tmp_path / "bos_eslesmesiz.xlsx"
+    _make_simple_xlsx(empty_xlsx, "Sadece aciklama satiri")
+
+    # Narrow terminal (width=90)
+    narrow_console = Console(width=90, record=True, force_terminal=False)
+    monkeypatch.setattr(cli_mod, "Console", lambda: narrow_console)
+    rc_narrow = main([str(pdf_path), str(xlsx_path), str(empty_xlsx), str(legacy_xls), "--dry-run"])
+    narrow_out = narrow_console.export_text()
+
+    assert rc_narrow == 0
+    assert pdf_name in narrow_out
+    assert xlsx_name in narrow_out
+    assert "…" not in narrow_out
+    assert "[1/3]" in narrow_out
+    assert "[2/3]" in narrow_out
+    assert "(eşleşme yok" in narrow_out
+    assert "MRS = MERSİS" in narrow_out
+    assert "eski_kopya.xls" in narrow_out
+    assert "önce .xlsx biçimine dönüştürün" in narrow_out
+    assert "Ornek Satış ve Dijital İş Servisleri A.Ş." in narrow_out or (
+        "Ornek Satış ve Dijital İş" in narrow_out and "Servisleri A.Ş." in narrow_out
+    )
+
+    # Wide terminal (width=160)
+    wide_console = Console(width=160, record=True, force_terminal=False)
+    monkeypatch.setattr(cli_mod, "Console", lambda: wide_console)
+    rc_wide = main([str(pdf_path), str(xlsx_path), "--dry-run"])
+    wide_out = wide_console.export_text()
+
+    assert rc_wide == 0
+    assert pdf_name in wide_out
+    assert xlsx_name in wide_out
+    assert "MERSİS" in wide_out
+    assert "…" not in wide_out

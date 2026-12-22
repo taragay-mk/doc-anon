@@ -165,6 +165,39 @@ def test_pdf_bordered_table_vkn_and_tckn_anchor_unlabeled_parties(tmp_path: Path
         check.close()
 
 
+def test_pdf_donem_metadata_beside_vkn_not_tagged_as_party(tmp_path: Path) -> None:
+    src = tmp_path / "donem_header.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    font_path = "/usr/share/fonts/TTF/DejaVuSans.ttf"
+    use_ttf = Path(font_path).is_file()
+    font_kwargs = {"fontname": "tr", "fontfile": font_path} if use_ttf else {"fontname": "helv"}
+
+    page.insert_text((50, 80), f"VKN: {VALID_VKN}", fontsize=10, **font_kwargs)
+    page.insert_text(
+        (260, 80),
+        "Dönem: 2026-11" if use_ttf else "Donem: 2026-11",
+        fontsize=10,
+        **font_kwargs,
+    )
+    doc.save(str(src))
+    doc.close()
+
+    out = tmp_path / "donem_header_anon.pdf"
+    result = anonymize_pdf(src, out, AnonRules(), AnonMapper())
+    assert result.counts.get("VKN") == 1
+    assert result.counts.get("FIRMA", 0) == 0
+    assert result.counts.get("KISI", 0) == 0
+
+    check = pymupdf.open(str(out))
+    try:
+        txt = check[0].get_text("text")
+        assert VALID_VKN not in txt
+        assert "2026-11" in txt
+    finally:
+        check.close()
+
+
 def test_pdf_low_text_emits_ocr_warning(tmp_path: Path) -> None:
     src = tmp_path / "scan.pdf"
     doc = pymupdf.open()

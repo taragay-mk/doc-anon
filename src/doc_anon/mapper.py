@@ -52,6 +52,8 @@ _LEGAL_SUFFIX_CANON: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bkom\s+sti(?=$|\s)"), "kom sti"),
     (re.compile(r"\bsan\s+ve\s+tic(?=$|\s)"), "san ve tic"),
     (re.compile(r"\btic\s+ve\s+san(?=$|\s)"), "tic ve san"),
+    (re.compile(r"\bticaret\b"), "tic"),
+    (re.compile(r"\bsanayi\b"), "san"),
     (re.compile(r"\bd\s+o\s+o\s+e\s+l(?=$|\s)"), "dooel"),
     (re.compile(r"\bd\s+o\s+o(?=$|\s)"), "doo"),
     (re.compile(r"\bl\s+l\s+c(?=$|\s)"), "llc"),

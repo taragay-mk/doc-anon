@@ -64,6 +64,49 @@ def test_satici_prefix_and_cell_zero_map_to_same_firma_alias() -> None:
     assert mapper.get_or_create("FIRMA", b_spans[0][2]) == "FIRMA_01"
 
 
+def test_glued_date_and_invoice_prefix_stripped_from_company_spans() -> None:
+    mapper = AnonMapper()
+    alfa_prefixed = extract_company_spans("03/11/2026-76-ALFA PETROL A.Ş.")
+    alfa_plain = extract_company_spans("ALFA PETROL A.Ş.")
+    assert alfa_prefixed == [(14, 30, "ALFA PETROL A.Ş.")]
+    assert mapper.get_or_create("FIRMA", alfa_prefixed[0][2]) == mapper.get_or_create(
+        "FIRMA", alfa_plain[0][2]
+    )
+
+    beta1 = extract_company_spans("05/11/2026-ABC2026000001234-BETA GIDA A.Ş.")
+    beta2 = extract_company_spans("12/11/2026-ABC2026000009876-BETA GIDA A.Ş.")
+    assert len(beta1) == 1 and beta1[0][2] == "BETA GIDA A.Ş."
+    assert len(beta2) == 1 and beta2[0][2] == "BETA GIDA A.Ş."
+    assert mapper.get_or_create("FIRMA", beta1[0][2]) == mapper.get_or_create("FIRMA", beta2[0][2])
+
+    cases = [
+        (
+            "10/11/2026-XYZ2026000010127-Kuzey Lojistik Ticaret A.Ş.",
+            "Kuzey Lojistik Ticaret A.Ş.",
+        ),
+        (
+            "25/11/2026-SP92026001777254-Ornek Satış ve Dijital İş Servisleri A.Ş.",
+            "Ornek Satış ve Dijital İş Servisleri A.Ş.",
+        ),
+        (
+            "25/11/2026-0092026000012345-Deneme Iletisim Hizmetleri A.S.",
+            "Deneme Iletisim Hizmetleri A.S.",
+        ),
+        (
+            "30/11/2026-P092026006207864-Bulut Telekomünikasyon A.S",
+            "Bulut Telekomünikasyon A.S",
+        ),
+        (
+            "09/11/2026-KL0202600001-KRM Birleşik Mağazalar A.Ş.",
+            "KRM Birleşik Mağazalar A.Ş.",
+        ),
+    ]
+    for raw, expected in cases:
+        spans = extract_company_spans(raw)
+        assert len(spans) == 1, f"Expected 1 span for {raw!r}, got {spans!r}"
+        assert spans[0][2] == expected, f"Expected {expected!r}, got {spans[0][2]!r}"
+
+
 def test_software_and_tab_names_rejected_as_companies() -> None:
     for bad in ("LUCA", "LUCA DEFTER", "LUCA MUTABAKAT", "Luca_Mutabakat", "KDV Kontrol", "Mizan"):
         assert is_non_entity_company(bad) is True, f"Should reject {bad!r}"

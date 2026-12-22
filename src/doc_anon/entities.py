@@ -115,6 +115,18 @@ COMPANY_NON_ENTITY_STOPWORDS = frozenset(
         "tablo",
         "grafik",
         "logo",
+        "onay kodu",
+        "tahakkuk no",
+        "beyanname",
+        "donem",
+        "vergi donemi",
+        "hesap donemi",
+        "beyan donemi",
+        "dosya tarih araligi",
+        "secilen ay",
+        "rapor tarihi",
+        "baski tarihi",
+        "saat",
         "zirve",
         "mikro",
         "parasut",
@@ -125,6 +137,29 @@ COMPANY_NON_ENTITY_STOPWORDS = frozenset(
 )
 
 _LEADING_NUMBER_PREFIX_RE = re.compile(r"^\d+[.)\-]\s*")
+
+# Leading date / invoice-number prefixes glued directly to brand names with '-'
+# e.g. "03/11/2026-76-ALFA", "10/11/2026-XYZ2026000010127-Kuzey",
+# "25/11/2026-0092026000012345-Deneme", "09/11/2026-KL0202600001-KRM".
+_DOC_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"(?:\d{2}[./]\d{2}[./]\d{4}|\d{4}-\d{2}-\d{2})"
+    r"(?:-[A-Za-z0-9]*\d[A-Za-z0-9]*)*-"
+    r"|[A-Za-z0-9]{1,5}20\d{6,14}-"
+    r"|\d{16}-"
+    r"|\d+-"
+    r")"
+)
+
+
+def strip_doc_prefix(text: str) -> str:
+    """Strip a leading glued date/invoice-number prefix (e.g. ``DD/MM/YYYY-No-``)."""
+    match = _DOC_PREFIX_RE.match(text)
+    if match is None:
+        return text
+    remainder = text[match.end() :]
+    return remainder if remainder else text
+
 
 # Standalone labels / separators that terminate backward company name collection
 _BOUNDARY_WORDS = frozenset(
@@ -1223,6 +1258,20 @@ def extract_company_spans(text: str) -> list[tuple[int, int, str]]:
                         and text[prefix_orig_start + sub_start].isspace()
                     ):
                         sub_start += 1
+                    collected.append(
+                        _TOKEN_RE.match(orig_prefix, sub_start)  # type: ignore[arg-type]
+                    )
+                break
+
+            # Stop on glued date/invoice-number prefix ("10/11/2026-XYZ2026000010127-Kuzey")
+            # keeping only the brand portion after the trailing '-'.
+            doc_prefix = _DOC_PREFIX_RE.match(raw_tok_check)
+            if doc_prefix is not None:
+                after_doc = raw_tok_check[doc_prefix.end() :]
+                if after_doc and _token_looks_company_body(after_doc, tr_ascii_fold(after_doc)):
+                    sub_start = (
+                        tok_match.start() + (len(raw_tok) - len(raw_tok_check)) + doc_prefix.end()
+                    )
                     collected.append(
                         _TOKEN_RE.match(orig_prefix, sub_start)  # type: ignore[arg-type]
                     )

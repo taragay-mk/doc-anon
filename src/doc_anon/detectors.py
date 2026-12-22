@@ -21,6 +21,10 @@ _IBAN_RE = re.compile(
 )
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _MERSIS_RE = re.compile(r"(?<!\d)\d{16}(?!\d)")
+_PRECEDING_DATE_DASH_RE = re.compile(
+    r"(?:\d{2}[./]\d{2}[./](?P<y1>\d{4})|(?P<y2>\d{4})-\d{2}-\d{2})-$"
+)
+_MERSIS_LABEL_NEAR_RE = re.compile(r"mers[iıİ]s", re.IGNORECASE)
 _PHONE_RE = re.compile(
     r"(?<![\d+])(?:\+90|0090|0)[\s\u00a0.\-]?\(?\d{3}\)?[\s\u00a0.\-]?\d{3}[\s\u00a0.\-]?\d{2}[\s\u00a0.\-]?\d{2}(?!\d)"
 )
@@ -138,6 +142,27 @@ def _add_term_list_matches(
                 search_from = f_end
 
 
+def _is_dated_invoice_no_not_mersis(text: str, start: int, end: int) -> bool:
+    """Return True for 16-digit e-invoice numbers immediately following ``date-``.
+
+    Matches ``DD/MM/YYYY-``, ``DD.MM.YYYY-``, or ``YYYY-MM-DD-`` followed by a 16-digit
+    value whose ``[3:7]`` slice equals the preceding date's year (unless an explicit
+    ``MERSİS``/``MERSIS`` label appears nearby).
+    """
+    raw = text[start:end]
+    if len(raw) != 16 or not raw.isdigit():
+        return False
+    label_window = text[max(0, start - 20) : start]
+    if _MERSIS_LABEL_NEAR_RE.search(label_window):
+        return False
+    prefix = text[max(0, start - 12) : start]
+    date_match = _PRECEDING_DATE_DASH_RE.search(prefix)
+    if date_match is None:
+        return False
+    year = date_match.group("y1") or date_match.group("y2")
+    return raw[3:7] == year
+
+
 def _add_regex_matches(
     text: str,
     pattern: re.Pattern[str],
@@ -153,6 +178,8 @@ def _add_regex_matches(
         if _spans_overlap(start, end, occupied):
             continue
         if _is_whitelisted(raw, whitelist_folded):
+            continue
+        if category == "MERSIS" and _is_dated_invoice_no_not_mersis(text, start, end):
             continue
         if validator is not None and not validator(raw):
             continue

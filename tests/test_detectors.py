@@ -59,3 +59,18 @@ def test_detects_all_categories_and_ignores_invalid_numbers() -> None:
     assert invalid_vkn not in [s.text for s in spans]
     assert invalid_tckn not in [s.text for s in spans]
     assert "ANKARA" not in [s.text for s in spans]
+
+
+def test_dated_16_digit_invoice_number_is_not_mersis() -> None:
+    rules = AnonRules()
+    inv_line = "25/11/2026-0092026000012345-Deneme Iletisim Hizmetleri A.S."
+    spans = detect_sensitive_spans(inv_line, rules)
+    assert all(s.category != "MERSIS" for s in spans)
+    assert any(s.category == "FIRMA" and s.text == "Deneme Iletisim Hizmetleri A.S." for s in spans)
+
+    # Explicit MERSİS label and standalone 16-digit MERSİS must still be detected
+    labeled = detect_sensitive_spans("MERSİS: 0123456789012345", rules)
+    assert any(s.category == "MERSIS" and s.text == "0123456789012345" for s in labeled)
+
+    standalone = detect_sensitive_spans("0123456789012345", rules)
+    assert any(s.category == "MERSIS" and s.text == "0123456789012345" for s in standalone)

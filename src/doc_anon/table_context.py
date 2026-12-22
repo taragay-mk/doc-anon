@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 
 from .detectors import is_valid_tckn, is_valid_vkn
-from .entities import has_company_legal_suffix, is_non_entity_company
+from .entities import has_company_legal_suffix, is_non_entity_company, strip_doc_prefix
 from .mapper import normalize_whitespace, tr_ascii_fold
 
 _PUNCT_CLEAN_RE = re.compile(r"[^\w\s]+")
@@ -65,6 +65,29 @@ _PARTY_NAME_TOKENS = (
 )
 _DASH_ONLY_RE = re.compile(r"^[\-–—_.*/\s]+$")
 _NON_NAME_VALUES = frozenset({"yok", "bos", "belirsiz", "n a", "na", "null", "none"})
+_METADATA_LABEL_STOPWORDS = frozenset(
+    {
+        "donem",
+        "vergi donemi",
+        "hesap donemi",
+        "beyan donemi",
+        "dosya tarih araligi",
+        "secilen ay",
+        "rapor tarihi",
+        "duzenleme tarihi",
+        "baski tarihi",
+        "sayfa",
+        "saat",
+        "onay kodu",
+        "tahakkuk no",
+        "beyanname",
+    }
+)
+_DATE_PERIOD_ONLY_RE = re.compile(
+    r"^[\d\s./\-:–—]+(?:(?:ocak|subat|mart|nisan|mayis|haziran|temmuz|agustos|"
+    r"eylul|ekim|kasim|aralik)[\d\s./\-:–—]*)?$",
+    re.IGNORECASE,
+)
 
 
 def _clean_header(text: object) -> str:
@@ -125,12 +148,29 @@ def header_role(text: object) -> str:
     return "generic"
 
 
-def extract_id_from_value(value: object) -> tuple[str, str] | None:
-    """Extract a checksum-valid ``('VKN' | 'TCKN', digits)`` pair from text or numeric value."""
+def extract_id_from_value(
+    value: object,
+    *,
+    number_format: str | None = None,
+) -> tuple[str, str] | None:
+    """Extract a checksum-valid ``('VKN' | 'TCKN', digits)`` pair from text or numeric value.
+
+    For integer Excel cells formatted with zero-padded patterns (``"0000000000"`` or
+    ``"00000000000"``), leading zeros are restored before running checksum validation.
+    """
     if isinstance(value, (bool, dt.datetime, dt.date, dt.time)):
         return None
     if isinstance(value, int):
-        raw = str(abs(value)) if value >= 0 else ""
+        if value < 0:
+            return None
+        fmt = (number_format or "").strip().strip('"')
+        raw = str(value)
+        if fmt == "0" * 11:
+            padded = raw.zfill(11)
+            return ("TCKN", padded) if is_valid_tckn(padded) else None
+        if fmt == "0" * 10:
+            padded = raw.zfill(10)
+            return ("VKN", padded) if is_valid_vkn(padded) else None
         if len(raw) == 11 and is_valid_tckn(raw):
             return ("TCKN", raw)
         if len(raw) == 10 and is_valid_vkn(raw):
@@ -144,7 +184,7 @@ def extract_id_from_value(value: object) -> tuple[str, str] | None:
         int_val = int(value)
         if int_val < 0:
             return None
-        return extract_id_from_value(int_val)
+        return extract_id_from_value(int_val, number_format=number_format)
     if not isinstance(value, str):
         return None
 
@@ -187,6 +227,17 @@ def is_valid_table_party_name(value: object, whitelist_folded: set[str]) -> bool
         return False
     if _PUNCT_CLEAN_RE.sub(" ", folded).strip() in _NON_NAME_VALUES:
         return False
+    if not has_company_legal_suffix(cleaned):
+        if _PUNCT_CLEAN_RE.sub(" ", folded).strip() in _METADATA_LABEL_STOPWORDS:
+            return False
+        if ":" in cleaned:
+            label_part, rhs_part = cleaned.split(":", 1)
+            label_norm = _PUNCT_CLEAN_RE.sub(" ", tr_ascii_fold(label_part)).strip()
+            rhs_norm = tr_ascii_fold(rhs_part).strip()
+            if label_norm in _METADATA_LABEL_STOPWORDS:
+                return False
+            if rhs_norm and _DATE_PERIOD_ONLY_RE.match(rhs_norm):
+                return False
     if classify_id_header(cleaned) is not None or is_party_name_header(cleaned):
         return False
     return not is_non_entity_company(cleaned)
@@ -244,6 +295,7 @@ def extract_table_party_entities(
     rows: Sequence[Sequence[object]],
     *,
     whitelist: Sequence[str] = (),
+    number_formats: Sequence[Sequence[str | None]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Extract ``(companies, persons)`` anchored by checksum-valid VKN/TCKN in table rows.
 
@@ -256,8 +308,14 @@ def extract_table_party_entities(
     seen_companies: set[str] = set()
     seen_persons: set[str] = set()
 
+    def _cell_fmt(r_idx: int, c_idx: int) -> str | None:
+        if number_formats is None or r_idx >= len(number_formats):
+            return None
+        fmt_row = number_formats[r_idx]
+        return fmt_row[c_idx] if c_idx < len(fmt_row) else None
+
     def _record(id_kind: str, raw_name: str) -> None:
-        cleaned = normalize_whitespace(raw_name)
+        cleaned = normalize_whitespace(strip_doc_prefix(normalize_whitespace(raw_name)))
         if not is_valid_table_party_name(cleaned, whitelist_folded):
             return
         folded = tr_ascii_fold(cleaned)
@@ -273,7 +331,7 @@ def extract_table_party_entities(
     active_pairs: list[tuple[int, str, int]] = []
     saw_header = False
 
-    for row in rows:
+    for r_idx, row in enumerate(rows):
         if not row:
             continue
         detected_pairs = _pair_columns(row)
@@ -288,7 +346,7 @@ def extract_table_party_entities(
         for id_idx, hdr_kind, name_idx in active_pairs:
             if id_idx >= len(row) or name_idx >= len(row):
                 continue
-            id_info = extract_id_from_value(row[id_idx])
+            id_info = extract_id_from_value(row[id_idx], number_format=_cell_fmt(r_idx, id_idx))
             if id_info is None:
                 continue
             val_kind, _digits = id_info
@@ -302,9 +360,9 @@ def extract_table_party_entities(
 
     # Header-less fallback: scan each row for valid VKN/TCKN next to a valid party name cell
     if not saw_header:
-        for row in rows:
+        for r_idx, row in enumerate(rows):
             for idx, cell in enumerate(row):
-                id_info = extract_id_from_value(cell)
+                id_info = extract_id_from_value(cell, number_format=_cell_fmt(r_idx, idx))
                 if id_info is None:
                     continue
                 val_kind, _digits = id_info
@@ -315,7 +373,10 @@ def extract_table_party_entities(
                         neighbor = row[n_idx]
                         if (
                             isinstance(neighbor, str)
-                            and extract_id_from_value(neighbor) is None
+                            and extract_id_from_value(
+                                neighbor, number_format=_cell_fmt(r_idx, n_idx)
+                            )
+                            is None
                             and is_valid_table_party_name(neighbor, whitelist_folded)
                         ):
                             _record(val_kind, neighbor)

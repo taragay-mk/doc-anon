@@ -230,6 +230,48 @@ def test_xlsm_opens_with_keep_vba_and_preserves_vba_blob(tmp_path: Path) -> None
         assert zcheck.read("xl/vbaProject.bin") == b"FAKE_VBA_PROJECT_DATA"
 
 
+def test_xlsx_zero_padded_vkn_and_invoice_prefix_preservation(tmp_path: Path) -> None:
+    # Build a valid 10-digit VKN starting with '0' so Excel stores it as a 9-digit int
+    leading_zero_vkn = ""
+    for prefix in range(10_000_000, 10_001_000):
+        candidate_9 = f"0{prefix}"
+        vkn = make_valid_vkn(candidate_9)
+        if vkn.startswith("0"):
+            leading_zero_vkn = vkn
+            break
+    assert len(leading_zero_vkn) == 10 and leading_zero_vkn.startswith("0")
+
+    src = tmp_path / "sifirli_vkn.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "VKN"
+    ws["B1"] = "Açıklama"
+    ws["A2"] = int(leading_zero_vkn)
+    ws["A2"].number_format = "0000000000"
+    ws["B2"] = "05/11/2026-ABC2026000001234-BETA GIDA A.Ş."
+    ws["B3"] = "12/11/2026-ABC2026000009876-BETA GIDA A.Ş."
+    ws["B4"] = "10/11/2026-XYZ2026000010127-Kuzey Lojistik Ticaret A.Ş."
+    ws["B5"] = "KUZEY LOJİSTİK TİC.A.Ş."
+    wb.save(src)
+    wb.close()
+
+    out = tmp_path / "sifirli_vkn_anon.xlsx"
+    result = anonymize_xlsx(src, out, AnonRules(), AnonMapper(), scale_amounts=Decimal("2.0"))
+    assert result.counts["VKN"] == 1
+    assert result.counts["FIRMA"] == 4
+
+    check = openpyxl.load_workbook(out, data_only=False)
+    try:
+        r = check.active
+        assert r["A2"].value == "VKN_01"
+        assert r["B2"].value == "05/11/2026-ABC2026000001234-FIRMA_01"
+        assert r["B3"].value == "12/11/2026-ABC2026000009876-FIRMA_01"
+        assert r["B4"].value == "10/11/2026-XYZ2026000010127-FIRMA_02"
+        assert r["B5"].value == "FIRMA_02"
+    finally:
+        check.close()
+
+
 def test_long_company_sheet_title_stays_within_31_chars(tmp_path: Path) -> None:
     src = tmp_path / "titles.xlsx"
     wb = openpyxl.Workbook()

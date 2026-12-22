@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from . import __version__
@@ -22,7 +23,6 @@ _SUPPORTED_SUFFIXES = frozenset({".pdf", ".xlsx", ".xlsm"})
 _LEGACY_XLS_SUFFIX = ".xls"
 _LEGACY_XLS_WARNING = "Eski .xls biçimi desteklenmiyor; önce .xlsx biçimine dönüştürün."
 _GLOB_CHARS = frozenset("*?[")
-_PREVIEW_TEXT_MAX_LEN = 48
 
 
 def _parse_scale(raw: str | None) -> Decimal | None:
@@ -232,57 +232,84 @@ def _resolve_inputs(
     return jobs, skipped_results
 
 
-def _truncate(text: str, limit: int = _PREVIEW_TEXT_MAX_LEN) -> str:
-    if len(text) <= limit:
-        return text
-    return f"{text[: limit - 1]}…"
-
-
 def _render_dry_run_details(console: Console, results: list[AnonResult]) -> None:
-    detail_table = Table(
-        title="doc-anon Önizleme (--dry-run)",
-        show_header=True,
-        header_style="bold magenta",
-    )
-    detail_table.add_column("Dosya", style="bold")
-    detail_table.add_column("Tür", style="cyan")
-    detail_table.add_column("Tespit Edilen Metin")
-    detail_table.add_column("Önerilen Takma Ad", style="green")
-    detail_table.add_column("Adet", justify="right")
+    preview_items = [item for item in results if item.status == "Önizleme"]
+    if not preview_items:
+        console.print("[yellow]Önizlenecek eşleşme bulunamadı.[/yellow]")
+        return
 
-    row_count = 0
-    for item in results:
-        if item.status != "Önizleme":
+    total = len(preview_items)
+    console.print("[bold magenta]doc-anon Önizleme (--dry-run)[/bold magenta]")
+    for idx, item in enumerate(preview_items, start=1):
+        header = (
+            f"\n[bold magenta]{escape(f'[{idx}/{total}]')}[/bold magenta] "
+            f"[bold]{escape(item.source_path.name)}[/bold]"
+        )
+        console.print(header, soft_wrap=True)
+
+        if not item.previews:
+            if item.warnings:
+                console.print(
+                    f"  [yellow](eşleşme yok — {escape('; '.join(item.warnings))})[/yellow]",
+                    soft_wrap=True,
+                )
+            else:
+                console.print("  [dim](eşleşme yok)[/dim]")
             continue
+
+        detail_table = Table(
+            show_header=True,
+            header_style="bold magenta",
+            expand=True,
+            padding=(0, 1),
+        )
+        detail_table.add_column("Tür", style="cyan", no_wrap=True)
+        detail_table.add_column("Tespit Edilen Metin", ratio=1, overflow="fold")
+        detail_table.add_column("Önerilen Takma Ad", style="green", no_wrap=True)
+        detail_table.add_column("Adet", justify="right", no_wrap=True)
+
         for preview in item.previews:
             detail_table.add_row(
-                item.source_path.name,
                 preview.category,
-                _truncate(preview.raw_text),
+                preview.raw_text,
                 preview.alias,
                 str(preview.count),
             )
-            row_count += 1
-
-    if row_count > 0:
         console.print(detail_table)
-    else:
-        console.print("[yellow]Önizlenecek eşleşme bulunamadı.[/yellow]")
 
 
 def _render_summary(console: Console, results: list[AnonResult], *, dry_run: bool) -> None:
-    table = Table(title="doc-anon Özet", show_header=True, header_style="bold cyan")
-    table.add_column("Dosya", style="bold")
-    table.add_column("Durum", no_wrap=True)
-    table.add_column("Firma", justify="right")
-    table.add_column("Kişi", justify="right")
-    table.add_column("VKN", justify="right")
-    table.add_column("TCKN", justify="right")
-    table.add_column("IBAN", justify="right")
-    table.add_column("MERSİS", justify="right")
-    table.add_column("E-posta", justify="right")
-    table.add_column("Telefon", justify="right")
-    table.add_column("Uyarı", style="yellow")
+    is_narrow = console.width < 140
+    table = Table(
+        title="doc-anon Özet",
+        show_header=True,
+        header_style="bold cyan",
+        padding=(0, 1),
+        caption="MRS = MERSİS" if is_narrow else None,
+        caption_justify="left",
+    )
+    if is_narrow:
+        table.add_column("#", style="bold", justify="right", no_wrap=True)
+        table.add_column("Durum", no_wrap=True)
+        table.add_column("Firma", justify="right", no_wrap=True)
+        table.add_column("Kişi", justify="right", no_wrap=True)
+        table.add_column("VKN", justify="right", no_wrap=True)
+        table.add_column("TCKN", justify="right", no_wrap=True)
+        table.add_column("IBAN", justify="right", no_wrap=True)
+        table.add_column("MRS", justify="right", no_wrap=True)
+        table.add_column("Mail", justify="right", no_wrap=True)
+        table.add_column("Tel", justify="right", no_wrap=True)
+    else:
+        table.add_column("Dosya", style="bold", overflow="fold")
+        table.add_column("Durum", no_wrap=True)
+        table.add_column("Firma", justify="right", no_wrap=True)
+        table.add_column("Kişi", justify="right", no_wrap=True)
+        table.add_column("VKN", justify="right", no_wrap=True)
+        table.add_column("TCKN", justify="right", no_wrap=True)
+        table.add_column("IBAN", justify="right", no_wrap=True)
+        table.add_column("MERSİS", justify="right", no_wrap=True)
+        table.add_column("E-posta", justify="right", no_wrap=True)
+        table.add_column("Telefon", justify="right", no_wrap=True)
 
     status_styles = {
         "İşlendi": "[green]İşlendi[/green]",
@@ -291,12 +318,14 @@ def _render_summary(console: Console, results: list[AnonResult], *, dry_run: boo
         "Hata": "[red]Hata[/red]",
     }
 
-    for item in results:
+    display_names: list[str] = []
+    for idx, item in enumerate(results, start=1):
         c = item.counts
-        warn_text = "; ".join(item.warnings) if item.warnings else "-"
         display_name = item.output_path.name if item.status == "İşlendi" else item.source_path.name
+        display_names.append(display_name)
+        first_col = str(idx) if is_narrow else display_name
         table.add_row(
-            display_name,
+            first_col,
             status_styles.get(item.status, item.status),
             str(c.get("FIRMA", 0)),
             str(c.get("KISI", 0)),
@@ -306,17 +335,22 @@ def _render_summary(console: Console, results: list[AnonResult], *, dry_run: boo
             str(c.get("MERSIS", 0)),
             str(c.get("EPOSTA", 0)),
             str(c.get("TEL", 0)),
-            warn_text,
         )
 
     console.print(table)
-    for item in results:
-        if item.status in ("Hata", "Atlandı") and item.warnings:
-            label = "Hata" if item.status == "Hata" else "Uyarı"
+    if is_narrow:
+        for idx, name in enumerate(display_names, start=1):
+            console.print(f"[bold]{escape(f'[{idx}]')}[/bold] {escape(name)}", soft_wrap=True)
+
+    for idx, item in enumerate(results, start=1):
+        if item.warnings:
             color = "red" if item.status == "Hata" else "yellow"
             console.print(
-                f"[{color}]{label} ({item.source_path.name}):[/{color}] " + "; ".join(item.warnings)
+                f"[{color}]{escape(f'[{idx}]')} {escape(item.source_path.name)}:[/{color}] "
+                f"{escape('; '.join(item.warnings))}",
+                soft_wrap=True,
             )
+
     processed = sum(1 for r in results if r.status in ("İşlendi", "Önizleme"))
     skipped = sum(1 for r in results if r.status == "Atlandı")
     failed = sum(1 for r in results if r.status == "Hata")

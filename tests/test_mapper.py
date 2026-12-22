@@ -31,6 +31,9 @@ def test_company_legal_suffix_punctuation_and_newline_variants_share_alias() -> 
     assert mapper.get_or_create("FIRMA", "Marmara Lojistik LTD ŞTİ") == "FIRMA_02"
     assert mapper.get_or_create("FIRMA", "Marmara Lojistik Limited Şirketi") == "FIRMA_02"
 
+    assert mapper.get_or_create("FIRMA", "Kuzey Lojistik Ticaret A.Ş.") == "FIRMA_03"
+    assert mapper.get_or_create("FIRMA", "KUZEY LOJİSTİK TİC.A.Ş.") == "FIRMA_03"
+
 
 def test_unique_truncated_pdf_prefix_reconciles_with_full_xlsx_name() -> None:
     mapper = AnonMapper()
