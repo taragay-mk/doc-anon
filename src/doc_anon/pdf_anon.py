@@ -7,19 +7,14 @@ from pathlib import Path
 
 import pymupdf
 
-from .config import AnonRules, ProfileConfig, load_profile
-from .detectors import detect_sensitive_spans
+from .config import AnonRules, ProfileConfig
 from .entities import is_structural_non_entity
-from .mapper import AnonMapper, AnonResult, EntityPreview, normalize_whitespace, record_preview
-from .ollama_ner import (
-    DEFAULT_OLLAMA_TIMEOUT,
-    DEFAULT_OLLAMA_URL,
-    apply_ambiguous_ollama_candidates,
-)
+from .mapper import AnonMapper, AnonResult, normalize_whitespace
+from .ollama_ner import DEFAULT_OLLAMA_TIMEOUT, DEFAULT_OLLAMA_URL
+from .pipeline import PipelineContext
 from .table_context import (
     classify_id_header,
     extract_id_from_value,
-    extract_segmented_party_entities,
     extract_table_party_entities,
     is_party_name_header,
 )
@@ -35,6 +30,7 @@ _SYSTEM_TTF_CANDIDATES = (
 _SCANNED_PDF_MIN_CHARS = 20
 _ROW_Y_TOLERANCE = 4.5
 _COL_X_GAP = 12.0
+_DETERMINISTIC_SOURCES = frozenset({"rules", "checksum", "regex"})
 
 
 @dataclass(slots=True)
@@ -147,34 +143,9 @@ def _rows_from_words_by_y(page: pymupdf.Page) -> list[list[str]]:
     return rows
 
 
-def _extract_pdf_context(
-    doc: pymupdf.Document,
-    rules: AnonRules,
-    mapper: AnonMapper,
-    profile: ProfileConfig,
-) -> tuple[list[str], list[str], list[str], dict[str, str]]:
-    """Pass 1: gather VKN/TCKN anchors, segmented parties, and ambiguous short bodies."""
-    all_companies: list[str] = []
-    all_persons: list[str] = []
-    seen_c: set[str] = set()
-    seen_p: set[str] = set()
-    source_overrides: dict[str, str] = {}
+def _extract_pdf_context(doc: pymupdf.Document, ctx: PipelineContext) -> None:
+    """Pass 1: populate ``ctx`` with VKN/TCKN anchors, segmented parties, and ambiguous bodies."""
     segment_rows: list[list[object]] = []
-
-    def _merge(companies: list[str], persons: list[str], src_tag: str = "") -> None:
-        for c in companies:
-            if c not in seen_c:
-                seen_c.add(c)
-                all_companies.append(c)
-            if src_tag:
-                source_overrides.setdefault(normalize_whitespace(c).casefold(), src_tag)
-        for p in persons:
-            if p not in seen_p:
-                seen_p.add(p)
-                all_persons.append(p)
-            if src_tag:
-                source_overrides.setdefault(normalize_whitespace(p).casefold(), src_tag)
-
     for page in doc:
         found_via_tables = False
         try:
@@ -185,44 +156,30 @@ def _extract_pdf_context(
                     segment_rows.extend(extracted)
                     comps, pers = extract_table_party_entities(
                         extracted,
-                        whitelist=rules.whitelist,
-                        profile=profile,
+                        whitelist=ctx.base_rules.whitelist,
+                        profile=ctx.profile,
                     )
-                    _merge(comps, pers, "table_anchor")
+                    ctx.merge_entities(comps, pers, "table_anchor")
         except (AttributeError, RuntimeError, TypeError, ValueError):
             found_via_tables = False
 
         y_rows = _rows_from_words_by_y(page)
         if y_rows:
             segment_rows.extend(y_rows)
-            if not found_via_tables or (not all_companies and not all_persons):
+            if not found_via_tables or (not ctx.table_companies and not ctx.table_persons):
                 comps, pers = extract_table_party_entities(
                     y_rows,
-                    whitelist=rules.whitelist,
-                    profile=profile,
+                    whitelist=ctx.base_rules.whitelist,
+                    profile=ctx.profile,
                 )
-                _merge(comps, pers, "table_anchor")
+                ctx.merge_entities(comps, pers, "table_anchor")
 
         page_text, _ = _build_page_word_index(page)
         if page_text:
             segment_rows.extend([[line] for line in page_text.splitlines() if line.strip()])
 
-    ambiguous: list[str] = []
     if segment_rows:
-        seg_res = extract_segmented_party_entities(
-            segment_rows,
-            whitelist=rules.whitelist,
-            known_persons=all_persons,
-            known_companies=all_companies,
-            mapper=mapper,
-            profile=profile,
-        )
-        for cand in seg_res.candidates:
-            source_overrides.setdefault(normalize_whitespace(cand.text).casefold(), cand.source)
-        _merge(seg_res.companies, seg_res.persons)
-        ambiguous = seg_res.ambiguous_bodies
-
-    return all_companies, all_persons, ambiguous, source_overrides
+        ctx.ingest_segmented_rows(segment_rows)
 
 
 def _subrect_for_word_slice(
@@ -280,9 +237,6 @@ def _rects_for_span(
     return [line_rects[key] for key in line_order]
 
 
-_DETERMINISTIC_SOURCES = frozenset({"rules", "checksum", "regex"})
-
-
 def _rect_inside_any(rect: pymupdf.Rect, containers: list[pymupdf.Rect], pad: float = 2.5) -> bool:
     cx = (rect.x0 + rect.x1) / 2.0
     cy = (rect.y0 + rect.y1) / 2.0
@@ -311,48 +265,39 @@ def _collect_table_header_rects(
             continue
         if len(extracted) < 2 or not rows:
             continue
-        first_row = extracted[0]
         non_empty = [
-            normalize_whitespace(str(c)) for c in first_row if isinstance(c, str) and c.strip()
+            normalize_whitespace(str(c)) for c in extracted[0] if isinstance(c, str) and c.strip()
         ]
-        if not non_empty:
+        if not non_empty or any(extract_id_from_value(c) is not None for c in non_empty):
             continue
-        # Never treat a data row holding a checksum-valid ID as a header row
-        if any(extract_id_from_value(c) is not None for c in non_empty):
-            continue
-        looks_like_header = any(
+        if any(
             classify_id_header(c) is not None
             or is_party_name_header(c)
             or is_structural_non_entity(c, profile)
             for c in non_empty
-        )
-        if not looks_like_header:
-            continue
-        header_bbox = getattr(rows[0], "bbox", None)
-        if header_bbox is not None:
-            rects.append(pymupdf.Rect(header_bbox))
+        ):
+            header_bbox = getattr(rows[0], "bbox", None)
+            if header_bbox is not None:
+                rects.append(pymupdf.Rect(header_bbox))
     return rects
 
 
 def _collect_page_redactions(
     page: pymupdf.Page,
-    rules: AnonRules,
-    mapper: AnonMapper,
-    profile: ProfileConfig,
-    source_overrides: dict[str, str],
+    ctx: PipelineContext,
 ) -> tuple[str, list[_RedactionItem]]:
     page_text, word_entries = _build_page_word_index(page)
     if not page_text:
         return "", []
-    spans = detect_sensitive_spans(page_text, rules, mapper=mapper, profile=profile)
+    spans = ctx.detect_spans(page_text)
     if not spans:
         return page_text, []
-    header_rects = _collect_table_header_rects(page, profile)
+    header_rects = _collect_table_header_rects(page, ctx.profile)
     items: list[_RedactionItem] = []
     placed_rects: list[pymupdf.Rect] = []
     for span in spans:
         raw_rects = _rects_for_span(page, word_entries, span.start, span.end)
-        src = source_overrides.get(normalize_whitespace(span.text).casefold(), span.source)
+        src = ctx.resolve_source(span.text, span.source)
         # Protect table header rows from heuristic KISI/FIRMA false positives
         if (
             header_rects
@@ -362,7 +307,7 @@ def _collect_page_redactions(
             and all(_rect_inside_any(r, header_rects) for r in raw_rects)
         ):
             continue
-        alias = mapper.get_or_create(span.category, span.text, span.explicit_alias)
+        alias = ctx.mapper.get_or_create(span.category, span.text, span.explicit_alias)
         kept = [r for r in raw_rects if not _rects_mostly_overlap(r, placed_rects)]
         if kept:
             placed_rects.extend(kept)
@@ -438,48 +383,33 @@ def anonymize_pdf(
     """Permanently redact sensitive text from a text-based PDF and clean metadata."""
     src = Path(source_path)
     dst = Path(output_path)
-    active_profile = profile if profile is not None else load_profile()
+    ctx = PipelineContext.create(rules, mapper, profile)
 
     pymupdf.TOOLS.set_small_glyph_heights(True)
 
-    counts: dict[str, int] = {}
-    warnings: list[str] = []
     overflow_pages: set[int] = set()
-    preview_map: dict[tuple[str, str], tuple[str, int, str]] = {}
     font_cache_checked = False
     unicode_font: Path | None = None
     total_non_ws_chars = 0
+    is_scanned = False
 
     doc = pymupdf.open(str(src))
     try:
-        table_c, table_p, ambiguous, source_overrides = _extract_pdf_context(
-            doc, rules, mapper, active_profile
-        )
-        effective_rules = (
-            rules.with_ner_entities(table_c, table_p) if (table_c or table_p) else rules
-        )
-
-        effective_rules = apply_ambiguous_ollama_candidates(
-            effective_rules,
-            ambiguous,
-            ollama_model,
-            ollama_url,
-            ollama_timeout,
-            source_overrides,
-            warnings,
+        _extract_pdf_context(doc, ctx)
+        ctx.finalize_pass1(
+            ollama_model=ollama_model,
+            ollama_url=ollama_url,
+            ollama_timeout=ollama_timeout,
         )
 
         for page_idx, page in enumerate(doc):
-            page_text, redactions = _collect_page_redactions(
-                page, effective_rules, mapper, active_profile, source_overrides
-            )
+            page_text, redactions = _collect_page_redactions(page, ctx)
             total_non_ws_chars += sum(1 for ch in page_text if not ch.isspace())
             if not redactions:
                 continue
 
             for item in redactions:
-                counts[item.category] = counts.get(item.category, 0) + 1
-                record_preview(preview_map, item.category, item.raw_text, item.alias, item.source)
+                ctx.record_hit(item.category, item.raw_text, item.alias, item.source)
 
             if dry_run:
                 continue
@@ -490,35 +420,35 @@ def anonymize_pdf(
             page.apply_redactions()
 
             for item in redactions:
-                target_rect = item.rects[0]
-                needs_unicode = effective_rules.font_file is not None or not item.alias.isascii()
+                needs_unicode = (
+                    ctx.effective_rules.font_file is not None or not item.alias.isascii()
+                )
                 if needs_unicode and not font_cache_checked:
-                    unicode_font = _find_unicode_font(effective_rules, warnings)
+                    unicode_font = _find_unicode_font(ctx.effective_rules, ctx.warnings)
                     font_cache_checked = True
                     if unicode_font is None and not item.alias.isascii():
-                        warnings.append(
+                        ctx.warnings.append(
                             "Türkçe karakterli takma ad için Unicode TTF font bulunamadı; "
                             "varsayılan font kullanılıyor."
                         )
                 _insert_alias_text(
                     page,
-                    target_rect,
+                    item.rects[0],
                     item.alias,
                     fontname="anon_unicode" if (needs_unicode and unicode_font) else "helv",
                     fontfile=str(unicode_font) if (needs_unicode and unicode_font) else None,
                     page_num=page_idx + 1,
-                    warnings=warnings,
+                    warnings=ctx.warnings,
                     overflow_pages=overflow_pages,
                 )
 
         if overflow_pages:
             pages_txt = ", ".join(str(p) for p in sorted(overflow_pages))
-            warnings.append(f"Sayfa {pages_txt}: bazı takma adlar kutuya yazılamadı.")
+            ctx.warnings.append(f"Sayfa {pages_txt}: bazı takma adlar kutuya yazılamadı.")
 
         if len(doc) > 0 and total_non_ws_chars < _SCANNED_PDF_MIN_CHARS:
-            warnings.append("Taranmış / OCR gerekli (metin katmanı çok düşük)")
-        elif not counts:
-            warnings.append("0 eşleşme")
+            ctx.warnings.append("Taranmış / OCR gerekli (metin katmanı çok düşük)")
+            is_scanned = True
 
         if not dry_run:
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -528,17 +458,4 @@ def anonymize_pdf(
     finally:
         doc.close()
 
-    previews = [
-        EntityPreview(category=cat, raw_text=display, alias=alias, count=cnt, source=src_tag)
-        for (cat, alias), (display, cnt, src_tag) in sorted(
-            preview_map.items(), key=lambda kv: (kv[0][0], kv[0][1])
-        )
-    ]
-    return AnonResult(
-        source_path=src,
-        output_path=dst,
-        counts=counts,
-        warnings=warnings,
-        status="Önizleme" if dry_run else "İşlendi",
-        previews=previews,
-    )
+    return ctx.build_result(src, dst, dry_run=dry_run, add_zero_match_warning=not is_scanned)
