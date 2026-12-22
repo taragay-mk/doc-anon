@@ -33,8 +33,10 @@ class ProfileConfig:
     voucher_prefixes: tuple[str, ...] = ()
     bucket_tags: tuple[str, ...] = ()
     inactive_bucket_markers: tuple[str, ...] = ()
+    ps_utts_prefix_regex: str = ""
     einvoice_no_regex: str = ""
     account_category_regex: str = ""
+    person_label_regex: str = ""
     header_stopwords: frozenset[str] = frozenset()
     warning_keywords: frozenset[str] = frozenset()
     sector_hints: frozenset[str] = frozenset()
@@ -44,6 +46,13 @@ class ProfileConfig:
     legal_suffixes_truncated: tuple[str, ...] = ()
     legal_suffix_regex: str = ""
     upper_dotless_suffix_regex: str = ""
+    terminal_legal_tokens: frozenset[str] = frozenset()
+    company_only_tokens: frozenset[str] = frozenset()
+    boundary_words: frozenset[str] = frozenset()
+    leading_glue_words: frozenset[str] = frozenset()
+    company_abbrevs: frozenset[str] = frozenset()
+    company_continuation_tail: frozenset[str] = frozenset()
+    xlsx_person_adjacent_labels: frozenset[str] = frozenset()
     optional_institutions: tuple[str, ...] = ()
 
 
@@ -91,11 +100,13 @@ def load_profile(name: str = "tr-muhasebe") -> ProfileConfig:
     legal_sec = (
         data.get("legal_suffixes", {}) if isinstance(data.get("legal_suffixes"), dict) else {}
     )
+    entities_sec = data.get("entities", {}) if isinstance(data.get("entities"), dict) else {}
     inst_sec = (
         data.get("optional_institutions", {})
         if isinstance(data.get("optional_institutions"), dict)
         else {}
     )
+    terminal_tokens = _load_str_frozenset(legal_sec.get("terminal_tokens"))
 
     return ProfileConfig(
         name=str(profile_sec.get("name", key)),
@@ -103,8 +114,10 @@ def load_profile(name: str = "tr-muhasebe") -> ProfileConfig:
         voucher_prefixes=_load_str_tuple(vouchers_sec.get("prefixes")),
         bucket_tags=_load_str_tuple(vouchers_sec.get("bucket_tags")),
         inactive_bucket_markers=_load_str_tuple(vouchers_sec.get("inactive_bucket_markers")),
+        ps_utts_prefix_regex=str(vouchers_sec.get("ps_utts_prefix_regex", "")),
         einvoice_no_regex=str(patterns_sec.get("einvoice_no_regex", "")),
         account_category_regex=str(patterns_sec.get("account_category_regex", "")),
+        person_label_regex=str(patterns_sec.get("person_label_regex", "")),
         header_stopwords=_load_str_frozenset(stop_sec.get("headers")),
         warning_keywords=_load_str_frozenset(stop_sec.get("warning_keywords")),
         sector_hints=_load_str_frozenset(stop_sec.get("sector_hints")),
@@ -116,6 +129,18 @@ def load_profile(name: str = "tr-muhasebe") -> ProfileConfig:
         legal_suffixes_truncated=_load_str_tuple(legal_sec.get("truncated")),
         legal_suffix_regex=str(legal_sec.get("regex", "")),
         upper_dotless_suffix_regex=str(legal_sec.get("upper_dotless_regex", "")),
+        terminal_legal_tokens=terminal_tokens,
+        company_only_tokens=terminal_tokens
+        | _load_str_frozenset(legal_sec.get("company_only_tokens")),
+        boundary_words=_load_str_frozenset(entities_sec.get("boundary_words")),
+        leading_glue_words=_load_str_frozenset(entities_sec.get("leading_glue_words")),
+        company_abbrevs=_load_str_frozenset(entities_sec.get("company_abbrevs")),
+        company_continuation_tail=_load_str_frozenset(
+            entities_sec.get("company_continuation_tail")
+        ),
+        xlsx_person_adjacent_labels=_load_str_frozenset(
+            entities_sec.get("xlsx_person_adjacent_labels")
+        ),
         optional_institutions=_load_str_tuple(inst_sec.get("names")),
     )
 

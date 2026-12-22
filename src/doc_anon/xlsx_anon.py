@@ -12,7 +12,7 @@ from openpyxl.comments import Comment
 from openpyxl.worksheet.worksheet import Worksheet
 
 from .config import AnonRules, ProfileConfig
-from .entities import XLSX_PERSON_ADJACENT_LABELS, is_valid_person_candidate
+from .entities import is_valid_person_candidate
 from .mapper import AnonMapper, AnonResult, normalize_whitespace, tr_ascii_fold
 from .ollama_ner import DEFAULT_OLLAMA_TIMEOUT, DEFAULT_OLLAMA_URL
 from .pipeline import PipelineContext
@@ -108,11 +108,11 @@ def _clear_workbook_metadata(wb: openpyxl.Workbook) -> None:
     props.description = ""
 
 
-def _is_person_label_cell(val: object) -> bool:
-    if not isinstance(val, str):
+def _is_person_label_cell(val: object, profile: ProfileConfig) -> bool:
+    if not isinstance(val, str) or not profile.xlsx_person_adjacent_labels:
         return False
     cleaned = re.sub(r"[:\-–—]+$", "", normalize_whitespace(tr_ascii_fold(val))).strip()
-    return cleaned in XLSX_PERSON_ADJACENT_LABELS
+    return cleaned in profile.xlsx_person_adjacent_labels
 
 
 def _collect_workbook_context(wb: openpyxl.Workbook, ctx: PipelineContext) -> None:
@@ -147,7 +147,7 @@ def _find_adjacent_person_coords(ws: Worksheet, ctx: PipelineContext) -> set[str
     rows = list(ws.iter_rows())
     for r_idx, row in enumerate(rows):
         for c_idx, cell in enumerate(row):
-            if not _is_person_label_cell(cell.value):
+            if not _is_person_label_cell(cell.value, ctx.profile):
                 continue
             for nr, nc in ((r_idx, c_idx + 1), (r_idx + 1, c_idx)):
                 if nr >= len(rows) or nc >= len(rows[nr]):

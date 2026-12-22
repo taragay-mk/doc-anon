@@ -444,7 +444,7 @@ def extract_table_party_entities(
     for id_kind, raw_name in _iter_table_id_name_pairs(
         rows, number_formats, whitelist_folded, profile
     ):
-        cleaned = normalize_whitespace(strip_doc_prefix(normalize_whitespace(raw_name)))
+        cleaned = normalize_whitespace(strip_doc_prefix(normalize_whitespace(raw_name), profile))
         if not is_valid_table_party_name(cleaned, whitelist_folded, profile=profile):
             continue
         folded = tr_ascii_fold(cleaned)
@@ -575,7 +575,11 @@ def _extract_bucket_candidate(raw: object, profile: ProfileConfig) -> str | None
         return rec.party_segments[-1].text if (rec.bucket_tag and rec.party_segments) else None
     if rec.party_segments:
         return rec.party_segments[-1].text
-    return strip_doc_prefix(cleaned) if sum(1 for ch in cleaned if ch.isalpha()) >= 2 else None
+    return (
+        strip_doc_prefix(cleaned, profile)
+        if sum(1 for ch in cleaned if ch.isalpha()) >= 2
+        else None
+    )
 
 
 def _row_bucket_cell_party(row: Sequence[object], profile: ProfileConfig) -> str | None:
@@ -730,7 +734,7 @@ def extract_segmented_party_entities(
             bucket_party = _row_bucket_cell_party(row, prof)
             hits = [(bucket_party, True, "bucket_rule")] if bucket_party is not None else []
         for party_text, explicit_bucket, src_tag in hits:
-            cleaned = normalize_whitespace(strip_doc_prefix(party_text))
+            cleaned = normalize_whitespace(strip_doc_prefix(party_text, prof))
             if not _is_valid_party_text(
                 cleaned, whitelist_folded, prof, explicit_bucket=explicit_bucket
             ):
