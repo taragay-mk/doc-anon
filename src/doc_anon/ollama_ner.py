@@ -96,6 +96,69 @@ def _should_retry_without_think(code: int, detail: str) -> bool:
     return "think" in low or "unknown field" in low or "not supported" in low or "invalid" in low
 
 
+def _format_missing_model_error(model: str, url: str, detail: str) -> str:
+    installed = _list_installed_models(url)
+    suggestion = (
+        f"yüklü modeller: {', '.join(installed)}"
+        if installed
+        else "yüklü model listesi alınamadı (/api/tags)"
+    )
+    return f"Ollama model '{model}' bulunamadı (HTTP 404: {detail}); {suggestion}"
+
+
+def _send_or_wrap_network_error(endpoint: str, body: dict[str, object], timeout: float) -> bytes:
+    """Send a chat request and convert transport errors into fatal ``OllamaError``."""
+    try:
+        return _send_chat_request(endpoint, body, timeout)
+    except urllib.error.HTTPError:
+        raise
+    except TimeoutError as exc:
+        raise OllamaError(
+            f"Ollama isteği zaman aşımına uğradı ({timeout:.0f}s): {endpoint}",
+            fatal=True,
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise OllamaError(
+            f"Ollama sunucusuna bağlanılamadı ({endpoint}): {exc.reason}",
+            fatal=True,
+        ) from exc
+    except OSError as exc:
+        raise OllamaError(f"Ollama ağ hatası ({endpoint}): {exc}", fatal=True) from exc
+
+
+def _retry_without_think(
+    endpoint: str,
+    body: dict[str, object],
+    timeout: float,
+) -> bytes:
+    fallback_body = dict(body)
+    fallback_body.pop("think", None)
+    try:
+        return _send_or_wrap_network_error(endpoint, fallback_body, timeout)
+    except urllib.error.HTTPError as retry_exc:
+        r_detail = _extract_http_error_detail(retry_exc)
+        raise OllamaError(
+            f"Ollama HTTP hatası ({retry_exc.code}): {r_detail} ({endpoint})",
+            fatal=retry_exc.code == 404,
+        ) from retry_exc
+
+
+def _parse_chat_envelope(raw_bytes: bytes) -> str:
+    try:
+        envelope = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise OllamaError(f"Ollama yanıt zarfı okunamadı: {exc}") from exc
+
+    if not isinstance(envelope, dict):
+        raise OllamaError("Ollama yanıt zarfı geçersiz.")
+    msg = envelope.get("message")
+    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+        return msg["content"]
+    if isinstance(envelope.get("response"), str):
+        return envelope["response"]
+    raise OllamaError("Ollama yanıtında 'message.content' veya 'response' alanı bulunamadı.")
+
+
 def _post_json_chat(
     system_prompt: str,
     user_content: str,
@@ -115,73 +178,95 @@ def _post_json_chat(
         ],
     }
     try:
-        raw_bytes = _send_chat_request(endpoint, body, timeout)
+        raw_bytes = _send_or_wrap_network_error(endpoint, body, timeout)
     except urllib.error.HTTPError as exc:
         detail = _extract_http_error_detail(exc)
         if _should_retry_without_think(exc.code, detail):
-            fallback_body = dict(body)
-            fallback_body.pop("think", None)
-            try:
-                raw_bytes = _send_chat_request(endpoint, fallback_body, timeout)
-            except urllib.error.HTTPError as retry_exc:
-                r_detail = _extract_http_error_detail(retry_exc)
-                raise OllamaError(
-                    f"Ollama HTTP hatası ({retry_exc.code}): {r_detail} ({endpoint})",
-                    fatal=retry_exc.code == 404,
-                ) from retry_exc
-            except TimeoutError as retry_exc:
-                raise OllamaError(
-                    f"Ollama isteği zaman aşımına uğradı ({timeout:.0f}s): {endpoint}",
-                    fatal=True,
-                ) from retry_exc
-            except urllib.error.URLError as retry_exc:
-                raise OllamaError(
-                    f"Ollama sunucusuna bağlanılamadı ({endpoint}): {retry_exc.reason}",
-                    fatal=True,
-                ) from retry_exc
-            except OSError as retry_exc:
-                raise OllamaError(
-                    f"Ollama ağ hatası ({endpoint}): {retry_exc}", fatal=True
-                ) from retry_exc
+            raw_bytes = _retry_without_think(endpoint, body, timeout)
         elif exc.code == 404:
-            installed = _list_installed_models(url)
-            suggestion = (
-                f"yüklü modeller: {', '.join(installed)}"
-                if installed
-                else "yüklü model listesi alınamadı (/api/tags)"
-            )
-            raise OllamaError(
-                f"Ollama model '{model}' bulunamadı (HTTP 404: {detail}); {suggestion}",
-                fatal=True,
-            ) from exc
+            raise OllamaError(_format_missing_model_error(model, url, detail), fatal=True) from exc
         else:
             raise OllamaError(f"Ollama HTTP hatası ({exc.code}): {detail} ({endpoint})") from exc
-    except TimeoutError as exc:
-        raise OllamaError(
-            f"Ollama isteği zaman aşımına uğradı ({timeout:.0f}s): {endpoint}",
-            fatal=True,
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise OllamaError(
-            f"Ollama sunucusuna bağlanılamadı ({endpoint}): {exc.reason}",
-            fatal=True,
-        ) from exc
-    except OSError as exc:
-        raise OllamaError(f"Ollama ağ hatası ({endpoint}): {exc}", fatal=True) from exc
+    return _parse_chat_envelope(raw_bytes)
 
+
+def _collect_unique_bodies(
+    bodies: Sequence[str],
+    whitelist: Sequence[str],
+) -> tuple[list[str], dict[str, str]]:
+    whitelist_folded = {normalize_whitespace(tr_casefold(w)) for w in whitelist if w.strip()}
+    unique_items: list[str] = []
+    allowed_by_folded: dict[str, str] = {}
+    for raw in bodies:
+        cleaned = normalize_whitespace(raw)
+        folded = normalize_whitespace(tr_casefold(cleaned))
+        if (
+            not cleaned
+            or len(cleaned) < 3
+            or len(cleaned) > 80
+            or folded in whitelist_folded
+            or folded in allowed_by_folded
+        ):
+            continue
+        allowed_by_folded[folded] = cleaned
+        unique_items.append(cleaned)
+    return unique_items, allowed_by_folded
+
+
+def _parse_classification_entry(
+    entry: object,
+    allowed_by_folded: dict[str, str],
+    profile: ProfileConfig | None,
+) -> Candidate | None:
+    if not isinstance(entry, dict):
+        return None
+    text_raw = entry.get("text")
+    label_raw = entry.get("label")
+    if not isinstance(text_raw, str) or not isinstance(label_raw, str):
+        return None
+    label = label_raw.strip().upper()
+    if label not in ("KISI", "FIRMA"):
+        return None
+    original = allowed_by_folded.get(normalize_whitespace(tr_casefold(text_raw)))
+    if original is None:
+        return None
+    if label == "KISI" and is_stopword_or_company_like_person(original, profile=profile):
+        return None
+    if label == "FIRMA" and is_non_entity_company(original, profile=profile):
+        return None
+    return Candidate(
+        text=original,
+        kind=label,
+        source="ollama",
+        confidence=0.78,
+        reason="ambiguous_body_classified",
+    )
+
+
+def _parse_batch_classifications(
+    raw_content: str,
+    allowed_by_folded: dict[str, str],
+    seen_keys: set[tuple[str, str]],
+    profile: ProfileConfig | None,
+) -> list[Candidate]:
     try:
-        envelope = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise OllamaError(f"Ollama yanıt zarfı okunamadı: {exc}") from exc
+        payload = json.loads(raw_content)
+    except json.JSONDecodeError as exc:
+        raise OllamaError(f"Ollama geçersiz JSON döndürdü: {exc}") from exc
+    entries = payload.get("classifications") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise OllamaError("Ollama JSON yanıtında 'classifications' liste olmalıdır.")
 
-    if not isinstance(envelope, dict):
-        raise OllamaError("Ollama yanıt zarfı geçersiz.")
-    msg = envelope.get("message")
-    if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-        return msg["content"]
-    if isinstance(envelope.get("response"), str):
-        return envelope["response"]
-    raise OllamaError("Ollama yanıtında 'message.content' veya 'response' alanı bulunamadı.")
+    out: list[Candidate] = []
+    for entry in entries:
+        cand = _parse_classification_entry(entry, allowed_by_folded, profile)
+        if cand is None:
+            continue
+        key = (cand.kind, normalize_key(cand.kind, cand.text))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            out.append(cand)
+    return out
 
 
 def classify_ambiguous_bodies(
@@ -207,23 +292,7 @@ def classify_ambiguous_bodies(
             f"Uyarı: Ollama URL yerel değil ({url}); belge metni dış sunucuya gönderilebilir."
         )
 
-    whitelist_folded = {normalize_whitespace(tr_casefold(w)) for w in whitelist if w.strip()}
-    unique_items: list[str] = []
-    allowed_by_folded: dict[str, str] = {}
-    for raw in bodies:
-        cleaned = normalize_whitespace(raw)
-        folded = normalize_whitespace(tr_casefold(cleaned))
-        if (
-            not cleaned
-            or len(cleaned) < 3
-            or len(cleaned) > 80
-            or folded in whitelist_folded
-            or folded in allowed_by_folded
-        ):
-            continue
-        allowed_by_folded[folded] = cleaned
-        unique_items.append(cleaned)
-
+    unique_items, allowed_by_folded = _collect_unique_bodies(bodies, whitelist)
     if not unique_items:
         return [], warnings
 
@@ -233,44 +302,9 @@ def classify_ambiguous_bodies(
         batch = unique_items[start : start + _CLASSIFY_BATCH_SIZE]
         prompt = "Öğeler:\n" + json.dumps(batch, ensure_ascii=False)
         raw_content = _post_json_chat(_CLASSIFY_SYSTEM_PROMPT, prompt, model, url, timeout)
-        try:
-            payload = json.loads(raw_content)
-        except json.JSONDecodeError as exc:
-            raise OllamaError(f"Ollama geçersiz JSON döndürdü: {exc}") from exc
-        entries = payload.get("classifications") if isinstance(payload, dict) else None
-        if not isinstance(entries, list):
-            raise OllamaError("Ollama JSON yanıtında 'classifications' liste olmalıdır.")
-
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            text_raw = entry.get("text")
-            label_raw = entry.get("label")
-            if not isinstance(text_raw, str) or not isinstance(label_raw, str):
-                continue
-            label = label_raw.strip().upper()
-            if label not in ("KISI", "FIRMA"):
-                continue
-            folded = normalize_whitespace(tr_casefold(text_raw))
-            original = allowed_by_folded.get(folded)
-            if original is None:
-                continue
-            if label == "KISI" and is_stopword_or_company_like_person(original, profile=profile):
-                continue
-            if label == "FIRMA" and is_non_entity_company(original, profile=profile):
-                continue
-            key = (label, normalize_key(label, original))
-            if key not in seen_keys:
-                seen_keys.add(key)
-                candidates.append(
-                    Candidate(
-                        text=original,
-                        kind=label,
-                        source="ollama",
-                        confidence=0.78,
-                        reason="ambiguous_body_classified",
-                    )
-                )
+        candidates.extend(
+            _parse_batch_classifications(raw_content, allowed_by_folded, seen_keys, profile)
+        )
     return candidates, warnings
 
 

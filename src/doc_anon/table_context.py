@@ -192,40 +192,25 @@ def header_role(text: object) -> str:
     return "generic"
 
 
-def extract_id_from_value(
-    value: object,
-    *,
-    number_format: str | None = None,
-) -> tuple[str, str] | None:
-    """Extract a checksum-valid ``('VKN' | 'TCKN', digits)`` pair from text or numeric value."""
-    if isinstance(value, (bool, dt.datetime, dt.date, dt.time)):
+def _extract_id_from_int(value: int, number_format: str | None) -> tuple[str, str] | None:
+    if value < 0:
         return None
-    if isinstance(value, int):
-        if value < 0:
-            return None
-        fmt = (number_format or "").strip().strip('"')
-        raw = str(value)
-        if fmt == "0" * 11:
-            padded = raw.zfill(11)
-            return ("TCKN", padded) if is_valid_tckn(padded) else None
-        if fmt == "0" * 10:
-            padded = raw.zfill(10)
-            return ("VKN", padded) if is_valid_vkn(padded) else None
-        if len(raw) == 11 and is_valid_tckn(raw):
-            return ("TCKN", raw)
-        if len(raw) == 10 and is_valid_vkn(raw):
-            return ("VKN", raw)
-        return None
-    if isinstance(value, (float, Decimal)):
-        if isinstance(value, float) and not value.is_integer():
-            return None
-        if isinstance(value, Decimal) and value != value.to_integral_value():
-            return None
-        int_val = int(value)
-        return None if int_val < 0 else extract_id_from_value(int_val, number_format=number_format)
-    if not isinstance(value, str):
-        return None
+    fmt = (number_format or "").strip().strip('"')
+    raw = str(value)
+    if fmt == "0" * 11:
+        padded = raw.zfill(11)
+        return ("TCKN", padded) if is_valid_tckn(padded) else None
+    if fmt == "0" * 10:
+        padded = raw.zfill(10)
+        return ("VKN", padded) if is_valid_vkn(padded) else None
+    if len(raw) == 11 and is_valid_tckn(raw):
+        return ("TCKN", raw)
+    if len(raw) == 10 and is_valid_vkn(raw):
+        return ("VKN", raw)
+    return None
 
+
+def _extract_id_from_text(value: str) -> tuple[str, str] | None:
     cleaned = normalize_whitespace(value)
     if not cleaned:
         return None
@@ -238,6 +223,39 @@ def extract_id_from_value(
     return None
 
 
+def extract_id_from_value(
+    value: object,
+    *,
+    number_format: str | None = None,
+) -> tuple[str, str] | None:
+    """Extract a checksum-valid ``('VKN' | 'TCKN', digits)`` pair from text or numeric value."""
+    if isinstance(value, (bool, dt.datetime, dt.date, dt.time)):
+        return None
+    if isinstance(value, int):
+        return _extract_id_from_int(value, number_format)
+    if isinstance(value, (float, Decimal)):
+        is_integral = (
+            value.is_integer() if isinstance(value, float) else value == value.to_integral_value()
+        )
+        return _extract_id_from_int(int(value), number_format) if is_integral else None
+    if isinstance(value, str):
+        return _extract_id_from_text(value)
+    return None
+
+
+def _is_metadata_label_or_period(cleaned: str, folded: str) -> bool:
+    if _PUNCT_CLEAN_RE.sub(" ", folded).strip() in _METADATA_LABEL_STOPWORDS:
+        return True
+    if ":" not in cleaned:
+        return False
+    label_part, rhs_part = cleaned.split(":", 1)
+    label_norm = _PUNCT_CLEAN_RE.sub(" ", tr_ascii_fold(label_part)).strip()
+    rhs_norm = tr_ascii_fold(rhs_part).strip()
+    return label_norm in _METADATA_LABEL_STOPWORDS or bool(
+        rhs_norm and _DATE_PERIOD_ONLY_RE.match(rhs_norm)
+    )
+
+
 def is_valid_table_party_name(
     value: object,
     whitelist_folded: set[str],
@@ -248,32 +266,24 @@ def is_valid_table_party_name(
     if not isinstance(value, str):
         return False
     cleaned = normalize_whitespace(value)
-    if not cleaned or len(cleaned) < 2:
-        return False
     if (
-        _DASH_ONLY_RE.match(cleaned)
+        not cleaned
+        or len(cleaned) < 2
+        or _DASH_ONLY_RE.match(cleaned)
         or ACCOUNT_CODE_RE.match(cleaned)
         or _DATE_VALUE_RE.match(cleaned)
         or _AMOUNT_VALUE_RE.match(cleaned)
         or cleaned.startswith("=")
+        or sum(1 for ch in cleaned if ch.isalpha()) < 2
     ):
-        return False
-    if sum(1 for ch in cleaned if ch.isalpha()) < 2:
         return False
     folded = normalize_whitespace(tr_ascii_fold(cleaned))
     if folded in whitelist_folded or _PUNCT_CLEAN_RE.sub(" ", folded).strip() in _NON_NAME_VALUES:
         return False
-    if not has_company_legal_suffix(cleaned, profile):
-        if _PUNCT_CLEAN_RE.sub(" ", folded).strip() in _METADATA_LABEL_STOPWORDS:
-            return False
-        if ":" in cleaned:
-            label_part, rhs_part = cleaned.split(":", 1)
-            label_norm = _PUNCT_CLEAN_RE.sub(" ", tr_ascii_fold(label_part)).strip()
-            rhs_norm = tr_ascii_fold(rhs_part).strip()
-            if label_norm in _METADATA_LABEL_STOPWORDS or (
-                rhs_norm and _DATE_PERIOD_ONLY_RE.match(rhs_norm)
-            ):
-                return False
+    if not has_company_legal_suffix(cleaned, profile) and _is_metadata_label_or_period(
+        cleaned, folded
+    ):
+        return False
     if classify_id_header(cleaned) is not None or is_party_name_header(cleaned):
         return False
     if is_structural_non_entity(cleaned, profile):
@@ -281,12 +291,26 @@ def is_valid_table_party_name(
     return not is_non_entity_company(cleaned, profile)
 
 
+def _pick_nearest_name_col(
+    id_idx: int,
+    name_cols: list[tuple[int, str]],
+    used_names: set[int],
+    *,
+    required_role: str | None = None,
+) -> int | None:
+    pool = [
+        n_idx
+        for n_idx, n_role in name_cols
+        if n_idx not in used_names and (required_role is None or n_role == required_role)
+    ]
+    return min(pool, key=lambda n_idx: abs(n_idx - id_idx)) if pool else None
+
+
 def _pair_columns(header_cells: Sequence[object]) -> list[tuple[int, str, int]]:
     id_cols: list[tuple[int, str, str]] = []
     name_cols: list[tuple[int, str]] = []
     for idx, cell in enumerate(header_cells):
-        id_kind = classify_id_header(cell)
-        if id_kind is not None:
+        if (id_kind := classify_id_header(cell)) is not None:
             id_cols.append((idx, id_kind, header_role(cell)))
         elif is_party_name_header(cell):
             name_cols.append((idx, header_role(cell)))
@@ -295,27 +319,112 @@ def _pair_columns(header_cells: Sequence[object]) -> list[tuple[int, str, int]]:
 
     pairs: list[tuple[int, str, int]] = []
     used_names: set[int] = set()
-    for id_idx, id_kind, id_role in id_cols:
-        if id_role == "generic":
-            continue
-        matches = [
-            n_idx for n_idx, n_role in name_cols if n_role == id_role and n_idx not in used_names
-        ]
-        if matches:
-            chosen = min(matches, key=lambda n_idx: abs(n_idx - id_idx))
-            pairs.append((id_idx, id_kind, chosen))
-            used_names.add(chosen)
-
-    paired_ids = {p[0] for p in pairs}
-    for id_idx, id_kind, _ in id_cols:
-        if id_idx in paired_ids:
-            continue
-        remaining = [n_idx for n_idx, _ in name_cols if n_idx not in used_names]
-        if remaining:
-            chosen = min(remaining, key=lambda n_idx: abs(n_idx - id_idx))
-            pairs.append((id_idx, id_kind, chosen))
-            used_names.add(chosen)
+    for match_exact in (True, False):
+        paired_ids = {p[0] for p in pairs}
+        for id_idx, id_kind, id_role in id_cols:
+            if id_idx in paired_ids or (match_exact and id_role == "generic"):
+                continue
+            chosen = _pick_nearest_name_col(
+                id_idx,
+                name_cols,
+                used_names,
+                required_role=id_role if match_exact else None,
+            )
+            if chosen is not None:
+                pairs.append((id_idx, id_kind, chosen))
+                used_names.add(chosen)
     return pairs
+
+
+def _cell_number_format(
+    number_formats: Sequence[Sequence[str | None]] | None,
+    r_idx: int,
+    c_idx: int,
+) -> str | None:
+    if number_formats is None or r_idx >= len(number_formats):
+        return None
+    fmt_row = number_formats[r_idx]
+    return fmt_row[c_idx] if c_idx < len(fmt_row) else None
+
+
+def _find_adjacent_party_name(
+    row: Sequence[object],
+    idx: int,
+    r_idx: int,
+    number_formats: Sequence[Sequence[str | None]] | None,
+    whitelist_folded: set[str],
+    profile: ProfileConfig | None,
+) -> str | None:
+    for offset in (-1, 1):
+        n_idx = idx + offset
+        if not (0 <= n_idx < len(row)):
+            continue
+        neighbor = row[n_idx]
+        if (
+            isinstance(neighbor, str)
+            and extract_id_from_value(
+                neighbor, number_format=_cell_number_format(number_formats, r_idx, n_idx)
+            )
+            is None
+            and is_valid_table_party_name(neighbor, whitelist_folded, profile=profile)
+        ):
+            return neighbor
+    return None
+
+
+def _iter_headerless_id_name_pairs(
+    rows: Sequence[Sequence[object]],
+    number_formats: Sequence[Sequence[str | None]] | None,
+    whitelist_folded: set[str],
+    profile: ProfileConfig | None,
+) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for r_idx, row in enumerate(rows):
+        if _pair_columns(row):
+            continue
+        for idx, cell in enumerate(row):
+            id_info = extract_id_from_value(
+                cell, number_format=_cell_number_format(number_formats, r_idx, idx)
+            )
+            if id_info is None:
+                continue
+            neighbor = _find_adjacent_party_name(
+                row, idx, r_idx, number_formats, whitelist_folded, profile
+            )
+            if neighbor is not None:
+                found.append((id_info[0], neighbor))
+    return found
+
+
+def _iter_table_id_name_pairs(
+    rows: Sequence[Sequence[object]],
+    number_formats: Sequence[Sequence[str | None]] | None,
+    whitelist_folded: set[str],
+    profile: ProfileConfig | None,
+) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    active_pairs: list[tuple[int, str, int]] = []
+    saw_header = False
+
+    for r_idx, row in enumerate(rows):
+        if not row:
+            continue
+        if detected := _pair_columns(row):
+            active_pairs = detected
+            saw_header = True
+            continue
+        for id_idx, _hdr_kind, name_idx in active_pairs:
+            if id_idx >= len(row) or name_idx >= len(row):
+                continue
+            id_info = extract_id_from_value(
+                row[id_idx], number_format=_cell_number_format(number_formats, r_idx, id_idx)
+            )
+            if id_info is not None and isinstance(row[name_idx], str):
+                found.append((id_info[0], row[name_idx]))
+
+    if saw_header:
+        return found
+    return _iter_headerless_id_name_pairs(rows, number_formats, whitelist_folded, profile)
 
 
 def extract_table_party_entities(
@@ -332,16 +441,12 @@ def extract_table_party_entities(
     seen_c: set[str] = set()
     seen_p: set[str] = set()
 
-    def _cell_fmt(r_idx: int, c_idx: int) -> str | None:
-        if number_formats is None or r_idx >= len(number_formats):
-            return None
-        fmt_row = number_formats[r_idx]
-        return fmt_row[c_idx] if c_idx < len(fmt_row) else None
-
-    def _record(id_kind: str, raw_name: str) -> None:
+    for id_kind, raw_name in _iter_table_id_name_pairs(
+        rows, number_formats, whitelist_folded, profile
+    ):
         cleaned = normalize_whitespace(strip_doc_prefix(normalize_whitespace(raw_name)))
         if not is_valid_table_party_name(cleaned, whitelist_folded, profile=profile):
-            return
+            continue
         folded = tr_ascii_fold(cleaned)
         if id_kind == "VKN" or has_company_legal_suffix(cleaned, profile):
             if folded not in seen_c:
@@ -350,51 +455,6 @@ def extract_table_party_entities(
         elif folded not in seen_p:
             seen_p.add(folded)
             persons.append(cleaned)
-
-    active_pairs: list[tuple[int, str, int]] = []
-    saw_header = False
-
-    for r_idx, row in enumerate(rows):
-        if not row:
-            continue
-        detected = _pair_columns(row)
-        if detected:
-            active_pairs = detected
-            saw_header = True
-            continue
-        if not active_pairs:
-            continue
-        for id_idx, _hdr_kind, name_idx in active_pairs:
-            if id_idx >= len(row) or name_idx >= len(row):
-                continue
-            id_info = extract_id_from_value(row[id_idx], number_format=_cell_fmt(r_idx, id_idx))
-            if id_info is not None and isinstance(row[name_idx], str):
-                _record(id_info[0], row[name_idx])
-
-    if not saw_header:
-        for r_idx, row in enumerate(rows):
-            if _pair_columns(row):
-                continue
-            for idx, cell in enumerate(row):
-                id_info = extract_id_from_value(cell, number_format=_cell_fmt(r_idx, idx))
-                if id_info is None:
-                    continue
-                for offset in (-1, 1):
-                    n_idx = idx + offset
-                    if 0 <= n_idx < len(row):
-                        neighbor = row[n_idx]
-                        if (
-                            isinstance(neighbor, str)
-                            and extract_id_from_value(
-                                neighbor, number_format=_cell_fmt(r_idx, n_idx)
-                            )
-                            is None
-                            and is_valid_table_party_name(
-                                neighbor, whitelist_folded, profile=profile
-                            )
-                        ):
-                            _record(id_info[0], neighbor)
-                            break
 
     return companies, persons
 
@@ -495,6 +555,29 @@ def _classify_party(
     return "FIRMA" if explicit_bucket else None
 
 
+def _extract_bucket_candidate(raw: object, profile: ProfileConfig) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = normalize_whitespace(raw)
+    if (
+        not cleaned
+        or cleaned.startswith("=")
+        or _matches_bucket_tag(cleaned, profile)
+        or _PURE_DATE_RE.match(cleaned)
+        or _PURE_RECEIPT_RE.match(cleaned)
+        or _AMOUNT_VALUE_RE.match(cleaned)
+        or ACCOUNT_CODE_RE.match(cleaned)
+        or extract_id_from_value(cleaned) is not None
+    ):
+        return None
+    rec = segment_text(cleaned, profile)
+    if "|" in cleaned:
+        return rec.party_segments[-1].text if (rec.bucket_tag and rec.party_segments) else None
+    if rec.party_segments:
+        return rec.party_segments[-1].text
+    return strip_doc_prefix(cleaned) if sum(1 for ch in cleaned if ch.isalpha()) >= 2 else None
+
+
 def _row_bucket_cell_party(row: Sequence[object], profile: ProfileConfig) -> str | None:
     """Single-row lookup: rightmost bucket-tagged cell -> first valid text cell to its right."""
     label_indices = [
@@ -506,30 +589,9 @@ def _row_bucket_cell_party(row: Sequence[object], profile: ProfileConfig) -> str
     ]
     for label_idx in reversed(label_indices):
         for right in row[label_idx + 1 :]:
-            if not isinstance(right, str):
-                continue
-            cleaned = normalize_whitespace(right)
-            if not cleaned or cleaned.startswith("=") or _matches_bucket_tag(cleaned, profile):
-                continue
-            if (
-                _PURE_DATE_RE.match(cleaned)
-                or _PURE_RECEIPT_RE.match(cleaned)
-                or _AMOUNT_VALUE_RE.match(cleaned)
-                or ACCOUNT_CODE_RE.match(cleaned)
-                or extract_id_from_value(cleaned) is not None
-            ):
-                continue
-            rec = segment_text(cleaned, profile)
-            if "|" in cleaned:
-                if rec.bucket_tag is None:
-                    continue
-                if rec.party_segments:
-                    return rec.party_segments[-1].text
-                continue
-            if rec.party_segments:
-                return rec.party_segments[-1].text
-            if sum(1 for ch in cleaned if ch.isalpha()) >= 2:
-                return strip_doc_prefix(cleaned)
+            cand = _extract_bucket_candidate(right, profile)
+            if cand is not None:
+                return cand
     return None
 
 
@@ -550,6 +612,91 @@ def _is_ambiguous_short_body(text: str, profile: ProfileConfig) -> bool:
     if any(tr_ascii_fold(w) in _GENERIC_BODY_DESC_TOKENS for w in words):
         return False
     return all(sum(1 for ch in w if ch.isalpha()) >= 2 for w in words)
+
+
+def _extract_row_segment_hits(
+    row: Sequence[object],
+    profile: ProfileConfig,
+) -> tuple[list[tuple[str, bool, str]], list[str]]:
+    """Collect ``(party_text, explicit_bucket, source)`` hits and ambiguous bodies from one row."""
+    hits: list[tuple[str, bool, str]] = []
+    ambiguous: list[str] = []
+    for cell in row:
+        if not isinstance(cell, str):
+            continue
+        stripped = cell.strip()
+        if not stripped or stripped.startswith("="):
+            continue
+        rec = segment_text(stripped, profile)
+        if rec.party_segments:
+            src_tag = (
+                "bucket_rule"
+                if rec.bucket_tag is not None
+                else "einvoice_prefix"
+                if rec.has_einvoice_prefix
+                else "profile_rule"
+            )
+            explicit_bucket = rec.bucket_tag is not None
+            hits.extend((seg.text, explicit_bucket, src_tag) for seg in rec.party_segments)
+        elif rec.voucher_type == "PS":
+            hits.extend(
+                (seg.text, False, "bucket_rule") for seg in rec.segments if seg.role == "body"
+            )
+        elif rec.voucher_type is not None:
+            ambiguous.extend(
+                normalize_whitespace(seg.text)
+                for seg in rec.segments
+                if seg.role == "body" and _is_ambiguous_short_body(seg.text, profile)
+            )
+    return hits, ambiguous
+
+
+def _row_has_tckn(
+    row: Sequence[object],
+    r_idx: int,
+    number_formats: Sequence[Sequence[str | None]] | None,
+) -> bool:
+    return any(
+        (
+            info := extract_id_from_value(
+                cell, number_format=_cell_number_format(number_formats, r_idx, c_idx)
+            )
+        )
+        is not None
+        and info[0] == "TCKN"
+        for c_idx, cell in enumerate(row)
+    )
+
+
+def _append_unique_ambiguous(
+    res: TableExtractionResult,
+    seen_amb: set[str],
+    ambiguous: list[str],
+    whitelist_folded: set[str],
+) -> None:
+    for body in ambiguous:
+        b_fold = tr_ascii_fold(body)
+        if b_fold not in whitelist_folded and b_fold not in seen_amb:
+            seen_amb.add(b_fold)
+            res.ambiguous_bodies.append(body)
+
+
+def _record_unique_segmented_party(
+    res: TableExtractionResult,
+    seen_c: set[str],
+    seen_p: set[str],
+    cat: str,
+    cleaned: str,
+    source: str,
+) -> None:
+    folded = normalize_whitespace(tr_ascii_fold(cleaned))
+    target_list, seen_set, conf = (
+        (res.persons, seen_p, 0.9) if cat == "KISI" else (res.companies, seen_c, 0.92)
+    )
+    if folded not in seen_set:
+        seen_set.add(folded)
+        target_list.append(cleaned)
+        res.candidates.append(Candidate(cleaned, cat, source, conf))
 
 
 def extract_segmented_party_entities(
@@ -573,108 +720,31 @@ def extract_segmented_party_entities(
     seen_p: set[str] = set()
     seen_amb: set[str] = set()
 
-    def _cell_fmt(r_idx: int, c_idx: int) -> str | None:
-        if number_formats is None or r_idx >= len(number_formats):
-            return None
-        fmt_row = number_formats[r_idx]
-        return fmt_row[c_idx] if c_idx < len(fmt_row) else None
-
-    def _record_party(
-        raw_party: str,
-        *,
-        has_tckn: bool,
-        explicit_bucket: bool,
-        source: str,
-    ) -> None:
-        cleaned = normalize_whitespace(strip_doc_prefix(raw_party))
-        if not _is_valid_party_text(
-            cleaned, whitelist_folded, prof, explicit_bucket=explicit_bucket
-        ):
-            return
-        cat = _classify_party(
-            cleaned,
-            has_tckn_on_row=has_tckn,
-            known_persons_folded=known_p,
-            known_companies_folded=known_c,
-            mapper=mapper,
-            profile=prof,
-            explicit_bucket=explicit_bucket,
-        )
-        if cat is None:
-            return
-        folded = normalize_whitespace(tr_ascii_fold(cleaned))
-        if cat == "KISI":
-            if folded not in seen_p:
-                seen_p.add(folded)
-                res.persons.append(cleaned)
-                res.candidates.append(Candidate(cleaned, "KISI", source, 0.9))
-        elif folded not in seen_c:
-            seen_c.add(folded)
-            res.companies.append(cleaned)
-            res.candidates.append(Candidate(cleaned, "FIRMA", source, 0.92))
-
     for r_idx, row in enumerate(rows):
         if not row or _is_summary_or_info_row(row) or _pair_columns(row):
             continue
-        has_tckn = any(
-            (info := extract_id_from_value(cell, number_format=_cell_fmt(r_idx, c_idx))) is not None
-            and info[0] == "TCKN"
-            for c_idx, cell in enumerate(row)
-        )
-
-        handled_by_segment = False
-        for cell in row:
-            if not isinstance(cell, str):
-                continue
-            stripped = cell.strip()
-            if not stripped or stripped.startswith("="):
-                continue
-            rec = segment_text(stripped, prof)
-            if rec.party_segments:
-                handled_by_segment = True
-                src_tag = (
-                    "bucket_rule"
-                    if rec.bucket_tag is not None
-                    else "einvoice_prefix"
-                    if rec.has_einvoice_prefix
-                    else "profile_rule"
-                )
-                for seg in rec.party_segments:
-                    _record_party(
-                        seg.text,
-                        has_tckn=has_tckn,
-                        explicit_bucket=(rec.bucket_tag is not None),
-                        source=src_tag,
-                    )
-            elif rec.voucher_type == "PS":
-                # Plain "PS <no> <GG/AA> <party>" without pipe or bucket column
-                body_segs = [s.text for s in rec.segments if s.role == "body"]
-                for b_text in body_segs:
-                    handled_by_segment = True
-                    _record_party(
-                        b_text,
-                        has_tckn=has_tckn,
-                        explicit_bucket=False,
-                        source="bucket_rule",
-                    )
-            elif rec.voucher_type is not None:
-                # Short unclassified voucher body (e.g. "MF 66 23/11 DENİZ YILMAZ") -> Ollama queue
-                for seg in rec.segments:
-                    if seg.role == "body" and _is_ambiguous_short_body(seg.text, prof):
-                        b_clean = normalize_whitespace(seg.text)
-                        b_fold = tr_ascii_fold(b_clean)
-                        if b_fold not in whitelist_folded and b_fold not in seen_amb:
-                            seen_amb.add(b_fold)
-                            res.ambiguous_bodies.append(b_clean)
-
-        if not handled_by_segment:
+        has_tckn = _row_has_tckn(row, r_idx, number_formats)
+        hits, ambiguous = _extract_row_segment_hits(row, prof)
+        _append_unique_ambiguous(res, seen_amb, ambiguous, whitelist_folded)
+        if not hits:
             bucket_party = _row_bucket_cell_party(row, prof)
-            if bucket_party is not None:
-                _record_party(
-                    bucket_party,
-                    has_tckn=has_tckn,
-                    explicit_bucket=True,
-                    source="bucket_rule",
-                )
+            hits = [(bucket_party, True, "bucket_rule")] if bucket_party is not None else []
+        for party_text, explicit_bucket, src_tag in hits:
+            cleaned = normalize_whitespace(strip_doc_prefix(party_text))
+            if not _is_valid_party_text(
+                cleaned, whitelist_folded, prof, explicit_bucket=explicit_bucket
+            ):
+                continue
+            cat = _classify_party(
+                cleaned,
+                has_tckn_on_row=has_tckn,
+                known_persons_folded=known_p,
+                known_companies_folded=known_c,
+                mapper=mapper,
+                profile=prof,
+                explicit_bucket=explicit_bucket,
+            )
+            if cat is not None:
+                _record_unique_segmented_party(res, seen_c, seen_p, cat, cleaned, src_tag)
 
     return res

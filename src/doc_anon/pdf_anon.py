@@ -98,10 +98,7 @@ def _build_page_word_index(page: pymupdf.Page) -> tuple[str, list[_WordEntry]]:
     return "".join(parts), entries
 
 
-def _rows_from_words_by_y(page: pymupdf.Page) -> list[list[str]]:
-    raw_words = page.get_text("words") or []
-    if not raw_words:
-        return []
+def _group_words_into_rows(raw_words: list[tuple]) -> list[list[tuple]]:
     sorted_words = sorted(raw_words, key=lambda w: ((w[1] + w[3]) / 2.0, w[0]))
     grouped_rows: list[list[tuple]] = []
     row_centers: list[float] = []
@@ -114,33 +111,39 @@ def _rows_from_words_by_y(page: pymupdf.Page) -> list[list[str]]:
         else:
             grouped_rows.append([w])
             row_centers.append(cy)
+    return grouped_rows
 
-    rows: list[list[str]] = []
-    for row_words in grouped_rows:
-        row_words.sort(key=lambda w: w[0])
-        cells: list[str] = []
-        current_tokens: list[str] = []
-        prev_x1: float | None = None
-        for x0, _y0, x1, _y1, word, *_rest in row_words:
-            if not word:
-                continue
-            if word in ("|", "│", "┃"):
-                if current_tokens:
-                    cells.append(" ".join(current_tokens))
-                    current_tokens = []
-                prev_x1 = x1
-                continue
-            if prev_x1 is not None and (x0 - prev_x1) > _COL_X_GAP and current_tokens:
+
+def _split_row_into_cells(row_words: list[tuple]) -> list[str]:
+    row_words.sort(key=lambda w: w[0])
+    cells: list[str] = []
+    current_tokens: list[str] = []
+    prev_x1: float | None = None
+    for x0, _y0, x1, _y1, word, *_rest in row_words:
+        if not word:
+            continue
+        if word in ("|", "│", "┃"):
+            if current_tokens:
                 cells.append(" ".join(current_tokens))
-                current_tokens = [word]
-            else:
-                current_tokens.append(word)
-            prev_x1 = x1
-        if current_tokens:
+                current_tokens = []
+        elif prev_x1 is not None and (x0 - prev_x1) > _COL_X_GAP and current_tokens:
             cells.append(" ".join(current_tokens))
-        if cells:
-            rows.append(cells)
-    return rows
+            current_tokens = [word]
+        else:
+            current_tokens.append(word)
+        prev_x1 = x1
+    if current_tokens:
+        cells.append(" ".join(current_tokens))
+    return cells
+
+
+def _rows_from_words_by_y(page: pymupdf.Page) -> list[list[str]]:
+    raw_words = page.get_text("words") or []
+    if not raw_words:
+        return []
+    return [
+        cells for row in _group_words_into_rows(raw_words) if (cells := _split_row_into_cells(row))
+    ]
 
 
 def _extract_pdf_context(doc: pymupdf.Document, ctx: PipelineContext) -> None:
@@ -368,6 +371,57 @@ def _insert_alias_text(
             warnings.append(f"Sayfa {page_num}: '{alias}' metni kutuya yazılamadı ({exc}).")
 
 
+def _resolve_alias_font(
+    ctx: PipelineContext,
+    alias: str,
+    unicode_font: Path | None,
+    font_cache_checked: bool,
+) -> tuple[str, str | None, Path | None, bool]:
+    needs_unicode = ctx.effective_rules.font_file is not None or not alias.isascii()
+    if needs_unicode and not font_cache_checked:
+        unicode_font = _find_unicode_font(ctx.effective_rules, ctx.warnings)
+        font_cache_checked = True
+        if unicode_font is None and not alias.isascii():
+            ctx.warnings.append(
+                "Türkçe karakterli takma ad için Unicode TTF font bulunamadı; "
+                "varsayılan font kullanılıyor."
+            )
+    if needs_unicode and unicode_font is not None:
+        return "anon_unicode", str(unicode_font), unicode_font, font_cache_checked
+    return "helv", None, unicode_font, font_cache_checked
+
+
+def _apply_page_redactions(
+    page: pymupdf.Page,
+    redactions: list[_RedactionItem],
+    page_num: int,
+    ctx: PipelineContext,
+    overflow_pages: set[int],
+    unicode_font: Path | None,
+    font_cache_checked: bool,
+) -> tuple[Path | None, bool]:
+    for item in redactions:
+        for rect in item.rects:
+            page.add_redact_annot(rect, fill=(1, 1, 1))
+    page.apply_redactions()
+
+    for item in redactions:
+        fontname, fontfile, unicode_font, font_cache_checked = _resolve_alias_font(
+            ctx, item.alias, unicode_font, font_cache_checked
+        )
+        _insert_alias_text(
+            page,
+            item.rects[0],
+            item.alias,
+            fontname=fontname,
+            fontfile=fontfile,
+            page_num=page_num,
+            warnings=ctx.warnings,
+            overflow_pages=overflow_pages,
+        )
+    return unicode_font, font_cache_checked
+
+
 def anonymize_pdf(
     source_path: Path,
     output_path: Path,
@@ -407,39 +461,17 @@ def anonymize_pdf(
             total_non_ws_chars += sum(1 for ch in page_text if not ch.isspace())
             if not redactions:
                 continue
-
             for item in redactions:
                 ctx.record_hit(item.category, item.raw_text, item.alias, item.source)
-
-            if dry_run:
-                continue
-
-            for item in redactions:
-                for rect in item.rects:
-                    page.add_redact_annot(rect, fill=(1, 1, 1))
-            page.apply_redactions()
-
-            for item in redactions:
-                needs_unicode = (
-                    ctx.effective_rules.font_file is not None or not item.alias.isascii()
-                )
-                if needs_unicode and not font_cache_checked:
-                    unicode_font = _find_unicode_font(ctx.effective_rules, ctx.warnings)
-                    font_cache_checked = True
-                    if unicode_font is None and not item.alias.isascii():
-                        ctx.warnings.append(
-                            "Türkçe karakterli takma ad için Unicode TTF font bulunamadı; "
-                            "varsayılan font kullanılıyor."
-                        )
-                _insert_alias_text(
+            if not dry_run:
+                unicode_font, font_cache_checked = _apply_page_redactions(
                     page,
-                    item.rects[0],
-                    item.alias,
-                    fontname="anon_unicode" if (needs_unicode and unicode_font) else "helv",
-                    fontfile=str(unicode_font) if (needs_unicode and unicode_font) else None,
-                    page_num=page_idx + 1,
-                    warnings=ctx.warnings,
-                    overflow_pages=overflow_pages,
+                    redactions,
+                    page_idx + 1,
+                    ctx,
+                    overflow_pages,
+                    unicode_font,
+                    font_cache_checked,
                 )
 
         if overflow_pages:
