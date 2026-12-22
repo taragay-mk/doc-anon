@@ -4,7 +4,7 @@ from .config import AnonRules, DetectorConfig, load_rules
 from .detectors import detect_sensitive_spans, is_valid_tckn, is_valid_tr_iban, is_valid_vkn
 from .mapper import AnonMapper, AnonResult, EntityPreview, tr_casefold
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "AnonMapper",

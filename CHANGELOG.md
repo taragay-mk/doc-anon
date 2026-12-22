@@ -2,6 +2,13 @@
 
 Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) ve [Semantic Versioning](https://semver.org/) ilkelerini izler.
 
+## [0.2.1] - 2026-12-22
+
+### Changed
+- **Ortak orkestrasyon (`pipeline.py`):** `pdf_anon.py` ve `xlsx_anon.py` içindeki Pass 1 / Pass 2 akışı, Ollama sınıflandırması ve `EntityPreview` kaydı format bağımsız `PipelineContext` katmanında birleştirildi (#1).
+- **Profil izolasyonu (`tr_muhasebe.toml`):** Coğrafya/ay/gün stopword listesi ile hukuki ek regex desenleri `entities.py` dosyasından `profiles/tr_muhasebe.toml` dosyasına taşındı; `generic` profil sızıntısı kapatıldı (#2).
+- **Karmaşıklık azaltımı (`C901`):** Yüksek karmaşıklıklı 21 fonksiyon davranış değişikliği olmadan küçük özel yardımcılara bölündü (#3).
+
 ## [0.2.0] - Unreleased (`refactor/pipeline`)
 
 ### Eklendi
