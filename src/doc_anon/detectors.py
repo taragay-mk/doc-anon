@@ -1,4 +1,4 @@
-"""Turkish tax/identity validators and non-overlapping text detectors."""
+"""Turkish tax/identity validators and unified non-overlapping text detectors."""
 
 from __future__ import annotations
 
@@ -6,15 +6,23 @@ import re
 from dataclasses import dataclass
 
 from .config import AnonRules
-from .mapper import AnonMapper, tr_casefold
+from .entities import (
+    extract_aggressive_person_spans,
+    extract_company_spans,
+    extract_labeled_person_spans,
+    is_non_entity_company,
+    is_stopword_or_company_like_person,
+)
+from .mapper import AnonMapper, normalize_whitespace, tr_casefold, tr_casefold_with_offsets
 
 _IBAN_RE = re.compile(
-    r"(?<![A-Za-z0-9])TR\d{2}(?:\s?\d{4}){5}\s?\d{2}(?![A-Za-z0-9])", re.IGNORECASE
+    r"(?<![A-Za-z0-9])TR\d{2}(?:[\s\u00a0]?\d{4}){5}[\s\u00a0]?\d{2}(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _MERSIS_RE = re.compile(r"(?<!\d)\d{16}(?!\d)")
 _PHONE_RE = re.compile(
-    r"(?<![\d+])(?:\+90|0090|0)[\s.\-]?\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{2}[\s.\-]?\d{2}(?!\d)"
+    r"(?<![\d+])(?:\+90|0090|0)[\s\u00a0.\-]?\(?\d{3}\)?[\s\u00a0.\-]?\d{3}[\s\u00a0.\-]?\d{2}[\s\u00a0.\-]?\d{2}(?!\d)"
 )
 _TCKN_RE = re.compile(r"(?<!\d)\d{11}(?!\d)")
 _VKN_RE = re.compile(r"(?<!\d)\d{10}(?!\d)")
@@ -63,7 +71,7 @@ def is_valid_tckn(value: str) -> bool:
 
 def is_valid_tr_iban(value: str) -> bool:
     """Validate a 26-character Turkish IBAN using ISO 13616 mod-97 == 1."""
-    cleaned = re.sub(r"\s+", "", value).upper()
+    cleaned = re.sub(r"[\s\u00a0]+", "", value).upper()
     if len(cleaned) != 26 or not cleaned.startswith("TR") or not cleaned[2:].isdigit():
         return False
     rearranged = cleaned[4:] + cleaned[:4]
@@ -76,31 +84,58 @@ def _spans_overlap(start: int, end: int, occupied: list[tuple[int, int]]) -> boo
 
 
 def _is_whitelisted(text: str, whitelist_folded: set[str]) -> bool:
-    return re.sub(r"\s+", " ", tr_casefold(text)).strip() in whitelist_folded
+    return normalize_whitespace(tr_casefold(text)) in whitelist_folded
 
 
-def _add_dictionary_matches(
+def _add_term_list_matches(
     text: str,
     folded_text: str,
-    rules: AnonRules,
+    offsets: list[tuple[int, int]],
+    terms: list[tuple[str, str, str]],
     whitelist_folded: set[str],
     occupied: list[tuple[int, int]],
     found: list[Detection],
+    *,
+    allow_whitespace_flex: bool = True,
 ) -> None:
-    for category, term, explicit_alias in rules.iter_dictionary_terms():
-        folded_term = tr_casefold(term)
+    if not terms or not folded_text:
+        return
+
+    for category, term, explicit_alias in terms:
+        folded_term = normalize_whitespace(tr_casefold(term))
         if not folded_term or folded_term in whitelist_folded:
             continue
-        search_from = 0
-        while True:
-            pos = folded_text.find(folded_term, search_from)
-            if pos == -1:
-                break
-            end = pos + len(folded_term)
-            if not _spans_overlap(pos, end, occupied):
-                found.append(Detection(category, pos, end, text[pos:end], explicit_alias))
-                occupied.append((pos, end))
-            search_from = end
+
+        if allow_whitespace_flex and " " in folded_term:
+            # Match across NBSP, multiple spaces, or a single wrapped line break
+            parts = [re.escape(part) for part in folded_term.split(" ")]
+            pattern = re.compile(r"[\s\u00a0]+".join(parts))
+            for match in pattern.finditer(folded_text):
+                f_start, f_end = match.span()
+                orig_start = offsets[f_start][0]
+                orig_end = offsets[f_end - 1][1]
+                raw = text[orig_start:orig_end]
+                if _is_whitelisted(raw, whitelist_folded):
+                    continue
+                if not _spans_overlap(orig_start, orig_end, occupied):
+                    found.append(Detection(category, orig_start, orig_end, raw, explicit_alias))
+                    occupied.append((orig_start, orig_end))
+        else:
+            search_from = 0
+            while True:
+                pos = folded_text.find(folded_term, search_from)
+                if pos == -1:
+                    break
+                f_end = pos + len(folded_term)
+                orig_start = offsets[pos][0]
+                orig_end = offsets[f_end - 1][1]
+                raw = text[orig_start:orig_end]
+                if not _is_whitelisted(raw, whitelist_folded) and not _spans_overlap(
+                    orig_start, orig_end, occupied
+                ):
+                    found.append(Detection(category, orig_start, orig_end, raw, explicit_alias))
+                    occupied.append((orig_start, orig_end))
+                search_from = f_end
 
 
 def _add_regex_matches(
@@ -125,18 +160,52 @@ def _add_regex_matches(
         occupied.append((start, end))
 
 
+def _add_entity_matches(
+    spans: list[tuple[int, int, str]],
+    category: str,
+    whitelist_folded: set[str],
+    occupied: list[tuple[int, int]],
+    found: list[Detection],
+) -> None:
+    for start, end, raw in spans:
+        if _spans_overlap(start, end, occupied):
+            continue
+        if _is_whitelisted(raw, whitelist_folded):
+            continue
+        found.append(Detection(category, start, end, raw))
+        occupied.append((start, end))
+
+
 def detect_sensitive_spans(text: str, rules: AnonRules) -> list[Detection]:
-    """Detect all non-overlapping sensitive spans in ``text`` ordered by position."""
+    """Detect all non-overlapping sensitive spans in ``text`` ordered by position.
+
+    Priority order (highest first):
+    1. Explicit ``rules.toml`` dictionary entries (longest first)
+    2. Structured checksum/regex detectors (IBAN, E-mail, MERSİS, Phone, TCKN, VKN)
+    3. Automatic Turkish/international company title extraction (``detect_companies``)
+    4. Optional local Ollama NER candidates (companies then persons)
+    5. Automatic person name extraction (labeled, then ``--aggressive-names`` if enabled)
+    """
     if not text:
         return []
 
-    whitelist_folded = {re.sub(r"\s+", " ", tr_casefold(w)).strip() for w in rules.whitelist}
-    folded_text = tr_casefold(text)
+    whitelist_folded = {normalize_whitespace(tr_casefold(w)) for w in rules.whitelist if w.strip()}
+    folded_text, offsets = tr_casefold_with_offsets(text)
     occupied: list[tuple[int, int]] = []
     found: list[Detection] = []
 
-    _add_dictionary_matches(text, folded_text, rules, whitelist_folded, occupied, found)
+    # 1. Explicit rules.toml dictionary matches (highest priority)
+    _add_term_list_matches(
+        text,
+        folded_text,
+        offsets,
+        rules.iter_dictionary_terms(),
+        whitelist_folded,
+        occupied,
+        found,
+    )
 
+    # 2. Structured regex/checksum detectors
     det = rules.detectors
     specs = (
         (det.iban, _IBAN_RE, "IBAN", is_valid_tr_iban),
@@ -150,6 +219,42 @@ def detect_sensitive_spans(text: str, rules: AnonRules) -> list[Detection]:
         if enabled:
             _add_regex_matches(
                 text, pattern, category, validator, whitelist_folded, occupied, found
+            )
+
+    # 3. Automatic company title extractor
+    if det.detect_companies:
+        _add_entity_matches(extract_company_spans(text), "FIRMA", whitelist_folded, occupied, found)
+
+    # 4. Optional NER entities (companies before persons, filtered through whitelist/stopwords)
+    if rules.ner_companies or rules.ner_persons:
+        ner_terms: list[tuple[str, str, str]] = []
+        for comp in rules.ner_companies:
+            c_clean = comp.strip()
+            if c_clean and not is_non_entity_company(c_clean):
+                ner_terms.append(("FIRMA", c_clean, ""))
+        for person in rules.ner_persons:
+            p_clean = person.strip()
+            if p_clean and not is_stopword_or_company_like_person(p_clean):
+                ner_terms.append(("KISI", p_clean, ""))
+        ner_terms.sort(key=lambda item: (-len(item[1]), item[0], item[1]))
+        _add_term_list_matches(
+            text,
+            folded_text,
+            offsets,
+            ner_terms,
+            whitelist_folded,
+            occupied,
+            found,
+        )
+
+    # 5. Automatic person name extractor (labeled first, aggressive mode opt-in)
+    if det.detect_persons:
+        _add_entity_matches(
+            extract_labeled_person_spans(text), "KISI", whitelist_folded, occupied, found
+        )
+        if rules.aggressive_names:
+            _add_entity_matches(
+                extract_aggressive_person_spans(text), "KISI", whitelist_folded, occupied, found
             )
 
     found.sort(key=lambda d: (d.start, d.end))

@@ -18,6 +18,42 @@ def test_turkish_case_insensitive_consistent_mapping() -> None:
     assert a4 == "FIRMA_02"
 
 
+def test_company_legal_suffix_punctuation_and_newline_variants_share_alias() -> None:
+    mapper = AnonMapper()
+    assert mapper.get_or_create("FIRMA", "ORNEK METAL A.Ş.") == "FIRMA_01"
+    assert mapper.get_or_create("FIRMA", "ornek metal a.s.") == "FIRMA_01"
+    assert mapper.get_or_create("FIRMA", "Ornek Metal A.Ş") == "FIRMA_01"
+    assert mapper.get_or_create("FIRMA", "ORNEK\nMETAL   AŞ,") == "FIRMA_01"
+    assert mapper.get_or_create("FIRMA", "Ornek Metal Anonim Şirketi") == "FIRMA_01"
+
+    assert mapper.get_or_create("FIRMA", "MARMARA LOJİSTİK LTD. ŞTİ.") == "FIRMA_02"
+    assert mapper.get_or_create("FIRMA", "marmara lojistik ltd.şti.") == "FIRMA_02"
+    assert mapper.get_or_create("FIRMA", "Marmara Lojistik LTD ŞTİ") == "FIRMA_02"
+    assert mapper.get_or_create("FIRMA", "Marmara Lojistik Limited Şirketi") == "FIRMA_02"
+
+
+def test_unique_truncated_pdf_prefix_reconciles_with_full_xlsx_name() -> None:
+    mapper = AnonMapper()
+    full_name = "KUZEY MARMARA ENERJİ VE LOJİSTİK LTD. ŞTİ."
+    truncated_pdf = "KUZEY MARMARA ENERJİ VE LO"  # >= 18 chars
+
+    assert mapper.get_or_create("FIRMA", full_name) == "FIRMA_01"
+    assert mapper.get_or_create("FIRMA", truncated_pdf) == "FIRMA_01"
+
+    # Ambiguous prefix matching two distinct companies MUST keep separate aliases
+    mapper2 = AnonMapper()
+    assert mapper2.get_or_create("FIRMA", "AKDENİZ TEKNOLOJİ VE İNŞAAT A.Ş.") == "FIRMA_01"
+    assert mapper2.get_or_create("FIRMA", "AKDENİZ TEKNOLOJİ VE GIDA LTD. ŞTİ.") == "FIRMA_02"
+    ambiguous = "AKDENİZ TEKNOLOJİ VE"
+    assert mapper2.get_or_create("FIRMA", ambiguous) == "FIRMA_03"
+
+
+def test_person_turkish_case_fold_consistency() -> None:
+    mapper = AnonMapper()
+    assert mapper.get_or_create("KISI", "İSMAİL IŞIK") == "KISI_01"
+    assert mapper.get_or_create("KISI", "ismail ışık") == "KISI_01"
+
+
 def test_iban_spaced_and_compact_share_alias_and_persist(tmp_path: Path) -> None:
     map_path = tmp_path / "mapping.json"
     mapper = AnonMapper()

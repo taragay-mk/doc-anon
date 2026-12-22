@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 
 @dataclass(slots=True)
 class DetectorConfig:
-    """Toggle switches for built-in regex/checksum detectors."""
+    """Toggle switches for built-in regex/checksum and entity detectors."""
 
     vkn: bool = True
     tckn: bool = True
@@ -17,6 +17,8 @@ class DetectorConfig:
     mersis: bool = True
     email: bool = True
     phone: bool = True
+    detect_companies: bool = True
+    detect_persons: bool = True
 
 
 @dataclass(slots=True)
@@ -30,6 +32,9 @@ class AnonRules:
     whitelist: list[str] = field(default_factory=list)
     detectors: DetectorConfig = field(default_factory=DetectorConfig)
     font_file: Path | None = None
+    aggressive_names: bool = False
+    ner_companies: list[str] = field(default_factory=list)
+    ner_persons: list[str] = field(default_factory=list)
 
     def iter_dictionary_terms(self) -> list[tuple[str, str, str]]:
         """Return ``(category, original_term, explicit_alias)`` tuples, longest term first."""
@@ -47,6 +52,18 @@ class AnonRules:
                     entries.append((category, cleaned, alias.strip()))
         entries.sort(key=lambda item: (-len(item[1]), item[0], item[1]))
         return entries
+
+    def with_ner_entities(
+        self,
+        companies: list[str],
+        persons: list[str],
+    ) -> AnonRules:
+        """Return a shallow copy with additional NER-discovered entity candidates."""
+        return replace(
+            self,
+            ner_companies=list(self.ner_companies) + list(companies),
+            ner_persons=list(self.ner_persons) + list(persons),
+        )
 
 
 def _validate_str_dict(raw: object, section: str) -> dict[str, str]:
@@ -75,7 +92,16 @@ def _validate_detectors(raw: object) -> DetectorConfig:
         return DetectorConfig()
     if not isinstance(raw, dict):
         raise ValueError("'detectors' bölümü bir tablo (dict) olmalıdır.")
-    allowed = {"vkn", "tckn", "iban", "mersis", "email", "phone"}
+    allowed = {
+        "vkn",
+        "tckn",
+        "iban",
+        "mersis",
+        "email",
+        "phone",
+        "detect_companies",
+        "detect_persons",
+    }
     unknown = set(raw) - allowed
     if unknown:
         raise ValueError(f"Bilinmeyen detector anahtarı: {', '.join(sorted(unknown))}")
@@ -88,15 +114,18 @@ def _validate_detectors(raw: object) -> DetectorConfig:
 
 
 def load_rules(path: Path | None) -> AnonRules:
-    """Load and validate a TOML rules file, or return defaults if ``path`` is ``None``."""
+    """Load and validate a TOML rules file, or return defaults if missing/empty."""
     if path is None:
         return AnonRules()
     rules_path = Path(path)
     if not rules_path.is_file():
-        raise FileNotFoundError(f"Kural dosyası bulunamadı: {rules_path}")
+        return AnonRules()
 
-    with rules_path.open("rb") as fh:
-        data = tomllib.load(fh)
+    raw_bytes = rules_path.read_bytes()
+    if not raw_bytes.strip():
+        return AnonRules()
+
+    data = tomllib.loads(raw_bytes.decode("utf-8"))
 
     rules_section = data.get("rules", {})
     if not isinstance(rules_section, dict):

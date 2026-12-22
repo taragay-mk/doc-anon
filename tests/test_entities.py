@@ -1,0 +1,172 @@
+"""Comprehensive synthetic tests for zero-config Turkish/international entity extractors."""
+
+from __future__ import annotations
+
+from doc_anon.config import AnonRules
+from doc_anon.detectors import detect_sensitive_spans
+from doc_anon.entities import (
+    extract_aggressive_person_spans,
+    extract_company_spans,
+    extract_labeled_person_spans,
+    is_non_entity_company,
+)
+from doc_anon.mapper import AnonMapper
+
+
+def test_extracts_turkish_and_international_companies_without_rules() -> None:
+    samples = [
+        ("Satıcı: ORNEK METAL SAN. VE TİC. A.Ş.", "ORNEK METAL SAN. VE TİC. A.Ş."),
+        ("Alıcı: Marmara Lojistik LTD. ŞTİ.", "Marmara Lojistik LTD. ŞTİ."),
+        ("Firma: Anadolu Enerji ANONİM ŞİRKETİ", "Anadolu Enerji ANONİM ŞİRKETİ"),
+        ("Tedarikçi: Kuzey Yapı Ltd.Sti.", "Kuzey Yapı Ltd.Sti."),
+        ("Vendor: Skopje Tech DOOEL", "Skopje Tech DOOEL"),
+        ("Company: Example Systems GmbH", "Example Systems GmbH"),
+        ("Bill To: Alpha Holdings A.G.", "Alpha Holdings A.G."),
+        ("Payer: Acme Analytics LLC", "Acme Analytics LLC"),
+        ("Client: Global Widget INC.", "Global Widget INC."),
+        ("Counterparty: Star Trade CORP.", "Star Trade CORP."),
+        ("Birim: Denizli Tarım KOOP.", "Denizli Tarım KOOP."),
+    ]
+    for line, expected in samples:
+        spans = extract_company_spans(line)
+        assert spans, f"Expected company match in: {line!r}"
+        assert any(expected in s[2] for s in spans), f"Got {spans!r} for {line!r}"
+
+
+def test_regression_first_word_preserved_and_stuck_or_dotless_suffixes() -> None:
+    cases = [
+        "ALFA PETROL A.Ş.",
+        "BETA LOJİSTİK TİC.A.Ş.",
+        "GAMA MADENCİLİK VE ENERJİ ANONİM ŞİRKETİ",
+        "DELTA PETROL TİCARET LTD.ŞTİ.",
+        "EPSİLON MAĞAZACILIK GIDA AŞ",
+        "KUZEY ORGANİZE SANAYİ BÖLGE MÜDÜRLÜĞÜ",
+        "ÖRNEK SAN.VE TİC.A.Ş.",
+        "ÖRNEK SAN.VE.TİC.A.Ş.",
+        "1.BETA LOJİSTİK TİC.A.Ş.",
+    ]
+    expected_full = {
+        "1.BETA LOJİSTİK TİC.A.Ş.": "BETA LOJİSTİK TİC.A.Ş.",
+    }
+    for raw in cases:
+        spans = extract_company_spans(raw)
+        assert len(spans) == 1, f"Expected 1 span for {raw!r}, got {spans!r}"
+        expected = expected_full.get(raw, raw)
+        assert spans[0][2] == expected, f"Expected {expected!r}, got {spans[0][2]!r}"
+
+
+def test_satici_prefix_and_cell_zero_map_to_same_firma_alias() -> None:
+    mapper = AnonMapper()
+    a_spans = extract_company_spans("Satıcı: ALFA PETROL A.Ş.")
+    b_spans = extract_company_spans("ALFA PETROL A.Ş.")
+    assert len(a_spans) == 1 and len(b_spans) == 1
+    assert mapper.get_or_create("FIRMA", a_spans[0][2]) == "FIRMA_01"
+    assert mapper.get_or_create("FIRMA", b_spans[0][2]) == "FIRMA_01"
+
+
+def test_software_and_tab_names_rejected_as_companies() -> None:
+    for bad in ("LUCA", "LUCA DEFTER", "LUCA MUTABAKAT", "Luca_Mutabakat", "KDV Kontrol", "Mizan"):
+        assert is_non_entity_company(bad) is True, f"Should reject {bad!r}"
+    assert is_non_entity_company("MİZAN LOJİSTİK A.Ş.") is False
+
+
+def test_extracts_two_line_wrapped_company_title() -> None:
+    text = "Mali Özet Raporu\nORNEK METAL SAN. VE TİC.\nA.Ş.\nVKN bilgisi aşağıdadır."
+    spans = extract_company_spans(text)
+    assert len(spans) == 1
+    assert "ORNEK METAL SAN. VE TİC." in spans[0][2]
+    assert "A.Ş." in spans[0][2]
+    assert "Mali Özet" not in spans[0][2]
+
+    text2 = "Rapor Başlığı\nMarmara Teknoloji\nLİMİTED ŞİRKETİ"
+    spans2 = extract_company_spans(text2)
+    assert len(spans2) == 1
+    assert "Marmara Teknoloji" in spans2[0][2]
+    assert "LİMİTED ŞİRKETİ" in spans2[0][2]
+
+
+def test_company_punct_and_nfd_variants_match() -> None:
+    nfd_text = "O\u0308rnek Ticaret A.S\u0327."
+    spans = extract_company_spans(nfd_text)
+    assert len(spans) == 1
+    assert spans[0][2] == nfd_text
+
+    nbsp_text = "Düzenleyen:\u00a0Akdeniz\u00a0Gıda\u00a0LTD.\u00a0ŞTİ."
+    spans2 = extract_company_spans(nbsp_text)
+    assert len(spans2) == 1
+    assert "Akdeniz" in spans2[0][2]
+    assert "ŞTİ." in spans2[0][2]
+
+
+def test_extracts_labeled_persons_and_skips_company_after_label() -> None:
+    text = (
+        "Sayın Ahmet Yılmaz\n"
+        "Yetkili: Mehmet Ali Demir\n"
+        "Hazırlayan: Ayşe Kaya\n"
+        "SMMM: Fatma Öztürk\n"
+        "Av. Caner Aydın\n"
+        "Satıcı: ORNEK METAL A.Ş.\n"
+    )
+    person_spans = extract_labeled_person_spans(text)
+    names = [s[2] for s in person_spans]
+    assert "Ahmet Yılmaz" in names
+    assert "Mehmet Ali Demir" in names
+    assert "Ayşe Kaya" in names
+    assert "Fatma Öztürk" in names
+    assert "Caner Aydın" in names
+    assert all("ORNEK METAL" not in name for name in names)
+
+    rules = AnonRules()
+    spans = detect_sensitive_spans(text, rules)
+    by_text = {s.text: s.category for s in spans}
+    assert by_text["ORNEK METAL A.Ş."] == "FIRMA"
+    assert by_text["Ahmet Yılmaz"] == "KISI"
+
+
+def test_aggressive_names_and_accounting_stopwords() -> None:
+    text = (
+        "Genel Toplam\n"
+        "Ara Toplam\n"
+        "Hesap Kodu\n"
+        "Hesap Adı\n"
+        "Hesap Planı\n"
+        "KDV Matrahı\n"
+        "Hesaplanan KDV\n"
+        "İndirilecek KDV\n"
+        "Devreden KDV\n"
+        "Ödenecek KDV\n"
+        "Borç Bakiye\n"
+        "Alacak Bakiye\n"
+        "Gelir Tablosu\n"
+        "Cari Hesap\n"
+        "Yevmiye Fişi\n"
+        "Mahsup Fişi\n"
+        "Belge Türü\n"
+        "Belge No\n"
+        "Fiş Tarihi\n"
+        "Ödeme Tarihi\n"
+        "Düzenleme Tarihi\n"
+        "Vergi Dairesi\n"
+        "Türkiye Cumhuriyeti\n"
+        "Hazine ve Maliye\n"
+        "İstanbul Ankara\n"
+        "Ocak Pazartesi\n"
+        "Kerem Şahin\n"
+        "ZEYNEP ARSLAN\n"
+    )
+    assert extract_labeled_person_spans(text) == []
+
+    agg = extract_aggressive_person_spans(text)
+    names = [s[2] for s in agg]
+    assert "Kerem Şahin" in names
+    assert "ZEYNEP ARSLAN" in names
+    assert len(names) == 2
+
+
+def test_detect_priority_rules_over_auto_and_company_over_person() -> None:
+    text = "Satıcı: Özel Proje A.Ş. - Yetkili: Ahmet Yılmaz"
+    rules = AnonRules(custom={"Özel Proje A.Ş.": "OZEL_01"})
+    spans = detect_sensitive_spans(text, rules)
+    by_text = {s.text: s.category for s in spans}
+    assert by_text["Özel Proje A.Ş."] == "OZEL"
+    assert by_text["Ahmet Yılmaz"] == "KISI"

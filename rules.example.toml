@@ -21,6 +21,8 @@ iban = true
 mersis = true
 email = true
 phone = true
+detect_companies = true
+detect_persons = true
 
 [companies]
 # Şirket eşleşmeleri: değer "" bırakılırsa deterministik FIRMA_01, FIRMA_02... atanır.
