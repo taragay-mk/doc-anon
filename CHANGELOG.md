@@ -2,6 +2,13 @@
 
 Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) ve [Semantic Versioning](https://semver.org/) ilkelerini izler.
 
+## [0.2.2] - 2026-12-22
+
+### Changed
+- **Profil izolasyonu (`tr_muhasebe.toml`):** `entities.py` içinde kalan 9 Türkçe sabit (`_BOUNDARY_WORDS`, `_LEADING_GLUE_WORDS`, `_COMPANY_ABBREVS`, `_COMPANY_CONTINUATION_TAIL`, `_TERMINAL_LEGAL_TOKENS`, `_COMPANY_ONLY_TOKENS`, `_PERSON_LABEL_RE`, `_PS_UTTS_PREFIX_RE`, `XLSX_PERSON_ADJACENT_LABELS`) `profiles/tr_muhasebe.toml` dosyasına taşındı; `generic` profil izolasyonu tamamlandı.
+- **Tek kaynak ve çağırıcı bağlama:** `company_only_tokens` yalnızca ek tokenları tutacak şekilde düzenlenip `load_profile()` içinde `terminal_tokens | company_only_tokens` olarak birleştirildi; `XLSX_PERSON_ADJACENT_LABELS` bağımlılığı `_is_person_label_cell(val, ctx.profile)` üzerinden profile bağlandı; `[vouchers].ps_utts_prefix_regex` eklendi ve `strip_doc_prefix(text, profile)` boş regex durumunda eşleşmeyi atlar.
+- **Lint (`C901`):** `pyproject.toml` içinde Ruff `C901` (McCabe karmaşıklık) kuralı `max-complexity = 12` ile kalıcı olarak etkinleştirildi.
+
 ## [0.2.1] - 2026-12-22
 
 ### Changed
