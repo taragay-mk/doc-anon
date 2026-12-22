@@ -1,20 +1,19 @@
-"""Zero-config Turkish & international company and person entity extractors."""
+"""Profile-driven Turkish & international company and person entity extractors."""
 
 from __future__ import annotations
 
 import re
 import unicodedata
 
+from .config import ProfileConfig, load_profile
 from .mapper import normalize_whitespace, tr_ascii_fold
+from .segmenter import DATE_DOC_PREFIX_RE
 
-# Turkish + Latin letter class (NFC)
 _TR_UPPER = "A-ZÇĞİÖŞÜÂÎÛ"
 _TR_LOWER = "a-zçğıöşüâîû"
 _TR_LETTER = f"{_TR_UPPER}{_TR_LOWER}"
-_TR_WORD_CHAR = f"{_TR_LETTER}0-9"
 
-# Legal suffix patterns applied to whitespace-normalized ASCII-folded or NFC text.
-# Using ASCII-folded forms avoids Turkish İ/i and I/ı mismatches as well as A.Ş./A.S. variants.
+# Full + truncated legal suffix matcher (dot-chained and uppercase dotless handled separately)
 _LEGAL_SUFFIX_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"organize\s+sanayi\s+bolge\s+mudurlugu"
@@ -51,117 +50,28 @@ _LEGAL_SUFFIX_RE = re.compile(
     r"|l\.?l\.?c\.?"
     r"|inc\.?"
     r"|corp\.?"
-    r")(?=$|[\s,;:|)\]/\-]|\.(?:\s|$))",
+    r"|limited\s+s(?:i(?:r(?:k(?:e(?:t)?)?)?)?)?"
+    r"|anonim\s+s(?:i(?:r(?:k(?:e(?:t)?)?)?)?)?"
+    r"|limit(?:e(?:d)?)?"
+    r"|ltd\.?\s*st"
+    r")(?=$|[\s,;:|)\]/\-…\u2026]|\.(?:\s|$|[…\u2026]))",
     re.IGNORECASE,
 )
-
-# Dotless uppercase suffixes matched directly against the original (case-sensitive) text
-# so ordinary words like lowercase "as" / "aş" are never misclassified as companies.
 _UPPER_DOTLESS_SUFFIX_RE = re.compile(
     r"(?<![A-Za-zÇĞİÖŞÜçğıöşü0-9])(?:AŞ|AS|OSB)(?=$|[\s,;:|)\]/\-]|\.(?:\s|$))"
 )
-
-# Software, worksheet tab, and accounting headings that must never be tagged as FIRMA
-COMPANY_NON_ENTITY_STOPWORDS = frozenset(
-    {
-        "luca",
-        "luca defter",
-        "luca mutabakat",
-        "mutabakat",
-        "mizan",
-        "muavin",
-        "yevmiye",
-        "yevmiye fisi",
-        "mahsup fisi",
-        "acilis fisi",
-        "kapanis fisi",
-        "tahsilat fisi",
-        "tediye fisi",
-        "kdv",
-        "kdv kontrol",
-        "kdv beyanname",
-        "kdv beyannamesi",
-        "kdv matrahi",
-        "hesaplanan kdv",
-        "indirilecek kdv",
-        "devreden kdv",
-        "odenecek kdv",
-        "gelir tablosu",
-        "bilanco",
-        "cari hesap",
-        "hesap plani",
-        "hesap kodu",
-        "hesap adi",
-        "genel toplam",
-        "ara toplam",
-        "borc bakiye",
-        "alacak bakiye",
-        "belge turu",
-        "belge no",
-        "fis tarihi",
-        "odeme tarihi",
-        "duzenleme tarihi",
-        "vergi dairesi",
-        "turkiye cumhuriyeti",
-        "hazine ve maliye",
-        "sheet",
-        "sayfa",
-        "ozet",
-        "rapor",
-        "detay",
-        "liste",
-        "kontrol",
-        "taslak",
-        "tablo",
-        "grafik",
-        "logo",
-        "onay kodu",
-        "tahakkuk no",
-        "beyanname",
-        "donem",
-        "vergi donemi",
-        "hesap donemi",
-        "beyan donemi",
-        "dosya tarih araligi",
-        "secilen ay",
-        "rapor tarihi",
-        "baski tarihi",
-        "saat",
-        "zirve",
-        "mikro",
-        "parasut",
-        "netsis",
-        "nebim",
-        "eta",
-    }
+_PS_UTTS_PREFIX_RE = re.compile(
+    r"^(?:UTTS\s+)?(?:PS|MF|SF|AF|YF)\s+\d+\s+\d{2}[./]\d{2}(?:[./]\d{2,4})?\s+",
+    re.IGNORECASE,
 )
-
 _LEADING_NUMBER_PREFIX_RE = re.compile(r"^\d+[.)\-]\s*")
+_SHORT_DOC_PREFIX_RE = re.compile(r"^(?:[A-Za-z0-9]{1,5}20\d{6,14}-|\d{16}-|\d+-)")
+_BULLET_START_RE = re.compile(r"^[•·▪▸►*–—]\s*|^\-\s+")
+_TOKEN_RE = re.compile(r"\S+")
+_NAME_WORD_TITLE_RE = re.compile(rf"^[{_TR_UPPER}][{_TR_LOWER}'’\-]*\.?$")
+_NAME_WORD_UPPER_RE = re.compile(rf"^[{_TR_UPPER}][{_TR_UPPER}'’\-]*\.?$")
+_NAME_WORD_ANY_RE = re.compile(rf"^[{_TR_UPPER}][{_TR_LETTER}'’\-]*\.?$")
 
-# Leading date / invoice-number prefixes glued directly to brand names with '-'
-# e.g. "03/11/2026-76-ALFA", "10/11/2026-XYZ2026000010127-Kuzey",
-# "25/11/2026-0092026000012345-Deneme", "09/11/2026-KL0202600001-KRM".
-_DOC_PREFIX_RE = re.compile(
-    r"^(?:"
-    r"(?:\d{2}[./]\d{2}[./]\d{4}|\d{4}-\d{2}-\d{2})"
-    r"(?:-[A-Za-z0-9]*\d[A-Za-z0-9]*)*-"
-    r"|[A-Za-z0-9]{1,5}20\d{6,14}-"
-    r"|\d{16}-"
-    r"|\d+-"
-    r")"
-)
-
-
-def strip_doc_prefix(text: str) -> str:
-    """Strip a leading glued date/invoice-number prefix (e.g. ``DD/MM/YYYY-No-``)."""
-    match = _DOC_PREFIX_RE.match(text)
-    if match is None:
-        return text
-    remainder = text[match.end() :]
-    return remainder if remainder else text
-
-
-# Standalone labels / separators that terminate backward company name collection
 _BOUNDARY_WORDS = frozenset(
     {
         "satici",
@@ -208,6 +118,12 @@ _BOUNDARY_WORDS = frozenset(
         "taraf",
         "kime",
         "kimden",
+        "ps",
+        "utts",
+        "mf",
+        "sf",
+        "af",
+        "yf",
         "to",
         "from",
         "company",
@@ -221,8 +137,6 @@ _BOUNDARY_WORDS = frozenset(
         "beneficiary",
     }
 )
-
-# Leading glue words stripped from the start of a collected company span
 _LEADING_GLUE_WORDS = frozenset(
     {
         "ve",
@@ -261,8 +175,6 @@ _LEADING_GLUE_WORDS = frozenset(
         "bir",
     }
 )
-
-# Words allowed inside company names even though they end with a period
 _COMPANY_ABBREVS = frozenset(
     {
         "san.",
@@ -292,8 +204,6 @@ _COMPANY_ABBREVS = frozenset(
         "loj.",
         "amb.",
         "kim.",
-        "plst.",
-        "st.",
         "co.",
         "inc.",
         "corp.",
@@ -304,10 +214,6 @@ _COMPANY_ABBREVS = frozenset(
         "ltd.sti.",
     }
 )
-
-# Tokens that indicate a company body continues across a single newline.
-# Terminal legal suffixes (a.s., ltd.sti., sti., dooel, gmbh, etc.) are intentionally excluded
-# so two separate companies on consecutive lines are never merged together.
 _COMPANY_CONTINUATION_TAIL = frozenset(
     {
         "ve",
@@ -328,12 +234,6 @@ _COMPANY_CONTINUATION_TAIL = frozenset(
         "kollektif",
         "komandit",
         "holding",
-        "ins.",
-        "muh.",
-        "paz.",
-        "ith.",
-        "ihr.",
-        "taah.",
         "metal",
         "otomotiv",
         "gida",
@@ -363,7 +263,6 @@ _COMPANY_CONTINUATION_TAIL = frozenset(
         "sanayi",
     }
 )
-
 _TERMINAL_LEGAL_TOKENS = frozenset(
     {
         "a.s.",
@@ -388,22 +287,12 @@ _TERMINAL_LEGAL_TOKENS = frozenset(
         "a.g.",
     }
 )
-
-# Suffix keywords used to detect company phrases erroneously captured as person names
-_COMPANY_ONLY_TOKENS = frozenset(
+_COMPANY_ONLY_TOKENS = _TERMINAL_LEGAL_TOKENS | frozenset(
     {
-        "a.s.",
-        "a.s",
-        "as.",
         "ltd",
         "ltd.",
-        "sti",
-        "sti.",
-        "ltd.sti.",
-        "ltd.sti",
         "anonim",
         "limited",
-        "sirketi",
         "sirket",
         "kollektif",
         "komandit",
@@ -411,19 +300,7 @@ _COMPANY_ONLY_TOKENS = frozenset(
         "koll.",
         "kom",
         "kom.",
-        "koop",
-        "koop.",
-        "kooperatifi",
         "holding",
-        "gmbh",
-        "dooel",
-        "doo",
-        "llc",
-        "inc",
-        "inc.",
-        "corp",
-        "corp.",
-        "a.g.",
         "san",
         "san.",
         "tic",
@@ -431,7 +308,6 @@ _COMPANY_ONLY_TOKENS = frozenset(
         "sanayi",
         "ticaret",
         "firma",
-        "firması",
         "firmasi",
         "vakfi",
         "vakif",
@@ -443,351 +319,11 @@ _COMPANY_ONLY_TOKENS = frozenset(
         "mudurlugu",
     }
 )
-
-# Accounting, finance, document heading, date, and geographic stopwords (ASCII-folded)
-PERSON_PHRASE_STOPWORDS = frozenset(
+_GEO_MONTH_DAY_WORDS = frozenset(
     {
-        "genel toplam",
-        "ara toplam",
-        "hesap kodu",
-        "hesap adi",
-        "hesap plani",
-        "kdv matrahi",
-        "hesaplanan kdv",
-        "indirilecek kdv",
-        "devreden kdv",
-        "odenecek kdv",
-        "borc bakiye",
-        "alacak bakiye",
-        "gelir tablosu",
-        "bilanco",
-        "mizan",
-        "muavin",
-        "cari hesap",
-        "yevmiye fisi",
-        "mahsup fisi",
-        "belge turu",
-        "belge no",
-        "fis tarihi",
-        "odeme tarihi",
-        "duzenleme tarihi",
-        "vergi dairesi",
-        "turkiye cumhuriyeti",
-        "hazine ve maliye",
-        "maliye bakanligi",
-        "ticaret sicil",
-        "ticaret odasi",
-        "sanayi odasi",
-        "vergi no",
-        "kimlik no",
-        "mersis no",
-        "fatura no",
-        "sira no",
-        "tarih araligi",
-        "rapor tarihi",
-        "kdv orani",
-        "kdv tutari",
-        "genel mudur",
-        "yetkili kisi",
-        "ilgili kisi",
-        "adi soyadi",
-        "ad soyad",
-        "hesap sahibi",
-        "kontrol eden",
-        "mali musavir",
-        "yeminli mali musavir",
-        "serbest muhasebeci",
-        "diger gelirler",
-        "diger giderler",
-        "donem net",
-        "oz kaynaklar",
-        "donen varliklar",
-        "duran varliklar",
-        "kisa vadeli",
-        "uzun vadeli",
-        "yabanci kaynaklar",
-        "aktif toplam",
-        "pasif toplam",
-        "nakit akis",
-        "tahsilat fisi",
-        "tediye fisi",
-        "acilis fisi",
-        "kapanis fisi",
-    }
-)
-
-PERSON_WORD_STOPWORDS = frozenset(
-    {
-        # Accounting & finance
-        "genel",
-        "ara",
-        "toplam",
-        "toplami",
-        "hesap",
-        "kodu",
-        "kod",
-        "adi",
-        "ad",
-        "plani",
-        "plan",
-        "kdv",
-        "matrah",
-        "matrahi",
-        "hesaplanan",
-        "indirilecek",
-        "devreden",
-        "odenecek",
-        "borc",
-        "alacak",
-        "bakiye",
-        "bakiyesi",
-        "gelir",
-        "gelirler",
-        "gider",
-        "giderler",
-        "tablo",
-        "tablosu",
-        "bilanco",
-        "mizan",
-        "muavin",
-        "cari",
-        "yevmiye",
-        "mahsup",
-        "fis",
-        "fisi",
-        "belge",
-        "turu",
-        "tur",
-        "no",
-        "numara",
-        "numarasi",
-        "tarih",
-        "tarihi",
-        "odeme",
-        "duzenleme",
-        "vergi",
-        "dairesi",
-        "daire",
-        "turkiye",
-        "cumhuriyeti",
-        "cumhuriyet",
-        "hazine",
-        "maliye",
-        "bakanlik",
-        "bakanligi",
-        "fatura",
-        "efatura",
-        "earsiv",
-        "edefter",
-        "ebeyan",
-        "beyanname",
-        "stopaj",
-        "muhtasar",
-        "damga",
-        "kurumlar",
-        "tevkifat",
-        "istisna",
-        "muafiyet",
-        "oran",
-        "orani",
-        "tutar",
-        "tutari",
-        "miktar",
-        "birim",
-        "fiyat",
-        "iskonto",
-        "iade",
-        "alis",
-        "satis",
-        "stok",
-        "kasa",
-        "banka",
-        "sube",
-        "subesi",
-        "cek",
-        "senet",
-        "nakit",
-        "doviz",
-        "tl",
-        "try",
-        "usd",
-        "eur",
-        "gbp",
-        "donem",
-        "aylik",
-        "yillik",
-        "acilis",
-        "kapanis",
-        "devir",
-        "aktif",
-        "pasif",
-        "varlik",
-        "varliklar",
-        "kaynak",
-        "kaynaklar",
-        "ozkaynak",
-        "ozkaynaklar",
-        "donen",
-        "duran",
-        "brut",
-        "net",
-        "kar",
-        "zarar",
-        "masraf",
-        "ucret",
-        "maas",
-        "prim",
-        "sigorta",
-        "sgk",
-        "bagkur",
-        "personel",
-        "calisan",
-        "isveren",
-        "ortaklar",
-        "alicilar",
-        "saticilar",
-        "borclar",
-        "alacaklar",
-        "amortisman",
-        "karsilik",
-        "tahsilat",
-        "tediye",
-        "hareket",
-        "hareketler",
-        "kayit",
-        "kalem",
-        "aciklama",
-        "detay",
-        "ozet",
-        "rapor",
-        "raporu",
-        "liste",
-        "listesi",
-        "kontrol",
-        "onay",
-        "imza",
-        "sayfa",
-        "satir",
-        "sutun",
-        "durum",
-        "sonuc",
-        "fark",
-        "musteri",
-        "satici",
-        "alici",
-        "tedarikci",
-        "yetkili",
-        "ilgili",
-        "sayin",
-        "mudur",
-        "yonetici",
-        "baskan",
-        "kurum",
-        "merkez",
-        "merkezi",
-        "bolum",
-        "bolumu",
-        "adres",
-        "sehir",
-        "ilce",
-        "mahalle",
-        "cadde",
-        "sokak",
-        "kat",
-        "telefon",
-        "faks",
-        "eposta",
-        "posta",
-        "iban",
-        "mersis",
-        "vkn",
-        "tckn",
-        "gib",
-        "smmm",
-        "ymm",
-        "musavir",
-        "muhasebe",
-        "finans",
-        "yonetim",
-        "defter",
-        "defteri",
-        "beyan",
-        "tahakkuk",
-        "ekstre",
-        "dekont",
-        "makbuz",
-        "irsaliye",
-        "siparis",
-        "sozlesme",
-        "teklif",
-        "proje",
-        "subat",
-        "mali",
-        "ticari",
-        "resmi",
-        "ozel",
-        "yeni",
-        "eski",
-        "buyuk",
-        "kucuk",
-        "kismi",
-        "tam",
-        "ilk",
-        "son",
-        "tum",
-        "butun",
-        "diger",
-        "sicil",
-        "odasi",
-        "sayili",
-        "nolu",
-        "soyadi",
-        "soyad",
-        "unvan",
-        "duzenleyen",
-        "hazirlayan",
-        "onaylayan",
-        "gonderen",
-        "sahibi",
-        "kisi",
-        "not",
-        "notlar",
-        "bilgi",
-        "ek",
-        "ekler",
-        "tumu",
-        "hareketsiz",
-        "gecerli",
-        "gecersiz",
-        "iptal",
-        "taslak",
-        "kopya",
-        "asil",
-        "birlesik",
-        "konsolide",
-        "gecici",
-        "kesin",
-        "kapanmis",
-        "acik",
-        "kapali",
-        "mevcut",
-        "onceki",
-        "sonraki",
-        "yuksek",
-        "dusuk",
-        "orta",
-        "hedef",
-        "gerceklesen",
-        "planlanan",
-        "bekleyen",
-        "tamamlanan",
-        "baslik",
-        "konu",
-        "korunmalidir",
-        "komsu",
-        "gizli",
-        # Months & Days
+        # Months & days
         "ocak",
+        "subat",
         "mart",
         "nisan",
         "mayis",
@@ -805,7 +341,7 @@ PERSON_WORD_STOPWORDS = frozenset(
         "cuma",
         "cumartesi",
         "pazar",
-        # Major cities & countries
+        # Major cities & countries (common surnames like Aydın/Denizli intentionally omitted)
         "istanbul",
         "ankara",
         "izmir",
@@ -821,23 +357,11 @@ PERSON_WORD_STOPWORDS = frozenset(
         "diyarbakir",
         "samsun",
         "trabzon",
-        "sanliurfa",
-        "malatya",
-        "erzurum",
-        "van",
-        "sakarya",
-        "tekirdag",
-        "manisa",
-        "balikesir",
-        "kahramanmaras",
-        "hatay",
-        "mugla",
-        "edirne",
-        "canakkale",
-        "kuzey",
-        "guney",
-        "dogu",
-        "bati",
+        "turkiye",
+        "cumhuriyeti",
+        "hazine",
+        "maliye",
+        "bakanligi",
         "makedonya",
         "almanya",
         "ingiltere",
@@ -848,20 +372,6 @@ PERSON_WORD_STOPWORDS = frozenset(
         "abd",
         "rusya",
         "cin",
-        "japonya",
-        "yunanistan",
-        "bulgaristan",
-        "romanya",
-        "ukrayna",
-        "avusturya",
-        "isvicre",
-        "belcika",
-        "polonya",
-        "irlanda",
-        "isvec",
-        "norvec",
-        "danimarka",
-        "finlandiya",
         "avrupa",
         "asya",
         "amerika",
@@ -871,51 +381,97 @@ PERSON_WORD_STOPWORDS = frozenset(
         "londra",
         "paris",
         "amsterdam",
+        "korunmalidir",
+        "komsu",
+        "satir",
+        "gizli",
+        "mali",
+        "yeni",
+        "eski",
+        "vergi",
+        "dairesi",
+        "daire",
+        "plani",
+        "kodu",
+        "adi",
+        "soyadi",
+        "tarihi",
+        "turu",
+        "numarasi",
+        "numara",
+        "yevmiye",
+        "fisi",
+        "cari",
+        "hesap",
+        "belge",
+        "fatura",
+        "odeme",
+        "duzenleme",
+        "devreden",
+        "odenecek",
+        "indirilecek",
+        "hesaplanan",
+        "gelir",
+        "tablosu",
+        "bilanco",
+        "mizan",
+        "muavin",
+        "luca",
+        "kdv",
+        "matrah",
+        "matrahi",
+        "borc",
+        "alacak",
+        "bakiye",
+        "toplam",
+        "genel",
+        "ara",
+        "no",
+        "sayfa",
+        "rapor",
+        "raporu",
+        "liste",
+        "ozet",
+        "yetkili",
+        "ilgili",
+        "sayin",
+        "mudur",
+        "yonetici",
+        "duzenleyen",
+        "hazirlayan",
+        "onaylayan",
+        "kontrol",
+        "gonderen",
+        "imza",
+        "smmm",
+        "ymm",
+        "musavir",
+        "muhasebe",
+        "iban",
+        "mersis",
+        "vkn",
+        "tckn",
+        "gib",
+        "hgs",
+        "yukleme",
+        "kaydi",
+        "su",
+        "elektrik",
+        "dogalgaz",
     }
 )
-
-# Label / title anchors for default person extraction
 _PERSON_LABEL_RE = re.compile(
     r"(?<![A-Za-z0-9ÇĞİÖŞÜçğıöşü])("
-    r"ad[ıi]\s+soyad[ıi]"
-    r"|ad\s+soyad"
-    r"|yetkili\s+ki[şs]i"
-    r"|ilgili\s+ki[şs]i"
-    r"|hesap\s+sahibi"
-    r"|kontrol\s+eden"
-    r"|genel\s+m[üu]d[üu]r"
-    r"|mali\s+m[üu][şs]avir"
-    r"|muhasebe\s+sorumlusu"
-    r"|s\.\s*m\.\s*m\.\s*m\."
-    r"|y\.\s*m\.\s*m\."
-    r"|smmm"
-    r"|ymm"
-    r"|say[ıi]n"
-    r"|sn\."
-    r"|yetkili"
-    r"|ilgili"
-    r"|y[öo]netici"
-    r"|m[üu]d[üu]r"
-    r"|d[üu]zenleyen"
-    r"|haz[ıi]rlayan"
-    r"|onaylayan"
-    r"|g[öo]nderen"
-    r"|al[ıi]c[ıi]"
-    r"|sat[ıi]c[ıi]"
-    r"|tedarik[çc]i"
-    r"|imza"
-    r"|ad[ıi]"
-    r"|soyad[ıi]"
-    r"|prof\.\s*dr\."
-    r"|do[çc]\.\s*dr\."
-    r"|av\."
-    r"|dr\."
-    r"|m[üu]h\."
+    r"ad[ıi]\s+soyad[ıi]|ad\s+soyad|yetkili\s+ki[şs]i|ilgili\s+ki[şs]i|hesap\s+sahibi"
+    r"|kontrol\s+eden|genel\s+m[üu]d[üu]r|mali\s+m[üu][şs]avir|muhasebe\s+sorumlusu"
+    r"|s\.\s*m\.\s*m\.\s*m\.|y\.\s*m\.\s*m\.|smmm|ymm|say[ıi]n|sn\.|yetkili|ilgili"
+    r"|y[öo]netici|m[üu]d[üu]r|d[üu]zenleyen|haz[ıi]rlayan|onaylayan|g[öo]nderen"
+    r"|al[ıi]c[ıi]|sat[ıi]c[ıi]|tedarik[çc]i|imza|ad[ıi]|soyad[ıi]"
+    r"|prof\.\s*dr\.|do[çc]\.\s*dr\.|av\.|dr\.|m[üu]h\."
     r")(?:\s*[:\-–—]\s*|\s+)",
     re.IGNORECASE,
 )
 
-# Standalone XLSX cell labels that indicate the adjacent cell holds a person name
 XLSX_PERSON_ADJACENT_LABELS = frozenset(
     {
         "adi soyadi",
@@ -945,105 +501,155 @@ XLSX_PERSON_ADJACENT_LABELS = frozenset(
     }
 )
 
-_TOKEN_RE = re.compile(r"\S+")
-_NAME_WORD_TITLE_RE = re.compile(rf"^[{_TR_UPPER}][{_TR_LOWER}'’\-]*\.?$")
-_NAME_WORD_UPPER_RE = re.compile(rf"^[{_TR_UPPER}][{_TR_UPPER}'’\-]*\.?$")
-_NAME_WORD_ANY_RE = re.compile(rf"^[{_TR_UPPER}][{_TR_LETTER}'’\-]*\.?$")
+
+def _fold_words(text: str) -> list[str]:
+    cleaned = re.sub(r"[_\W]+", " ", tr_ascii_fold(text))
+    return [w for w in cleaned.split() if w]
+
+
+def _profile_header_sets(profile: ProfileConfig) -> tuple[frozenset[str], frozenset[str]]:
+    phrases = frozenset(" ".join(_fold_words(h)) for h in profile.header_stopwords if h.strip())
+    tokens = frozenset(tok for phrase in phrases for tok in phrase.split() if len(tok) >= 2)
+    return phrases, tokens
+
+
+def _profile_warning_keywords(profile: ProfileConfig) -> frozenset[str]:
+    return frozenset(" ".join(_fold_words(k)) for k in profile.warning_keywords if k.strip())
+
+
+def _resolve_profile(profile: ProfileConfig | None) -> ProfileConfig:
+    return profile if profile is not None else load_profile()
+
+
+def strip_doc_prefix(text: str) -> str:
+    """Strip leading pipe headers, ``PS``/``MF`` voucher prefixes, and glued date/doc numbers."""
+    cur = text.strip()
+    if "|" in cur:
+        rightmost = cur.rsplit("|", 1)[-1].strip()
+        if rightmost:
+            cur = rightmost
+    ps_match = _PS_UTTS_PREFIX_RE.match(cur)
+    if ps_match is not None and cur[ps_match.end() :].strip():
+        cur = cur[ps_match.end() :].strip()
+    for doc_re in (DATE_DOC_PREFIX_RE, _SHORT_DOC_PREFIX_RE):
+        doc_match = doc_re.match(cur)
+        if doc_match is not None and cur[doc_match.end() :].strip():
+            cur = cur[doc_match.end() :].strip()
+            break
+    return cur
 
 
 def has_company_legal_suffix(text: str) -> bool:
-    """Return True if ``text`` contains an explicit Turkish or international legal suffix."""
+    """Return True if ``text`` contains an explicit or truncated Turkish/intl legal suffix."""
     cleaned = normalize_whitespace(text)
     if not cleaned:
         return False
-    folded = tr_ascii_fold(cleaned)
-    return bool(_LEGAL_SUFFIX_RE.search(folded) or _UPPER_DOTLESS_SUFFIX_RE.search(cleaned))
+    return bool(
+        _LEGAL_SUFFIX_RE.search(tr_ascii_fold(cleaned)) or _UPPER_DOTLESS_SUFFIX_RE.search(cleaned)
+    )
 
 
-def is_non_entity_company(text: str) -> bool:
-    """Return True if ``text`` is a software/tab/accounting heading rather than a company."""
+def is_structural_non_entity(text: str, profile: ProfileConfig | None = None) -> bool:
+    """Return True for table headers, bucket labels, bullet warnings, or account categories."""
     cleaned = normalize_whitespace(text)
     if not cleaned or len(cleaned) < 2:
-        return True
-    if re.fullmatch(r"[\d.,/\-–—\s%]+", cleaned):
         return True
     if has_company_legal_suffix(cleaned):
         return False
-    # Reject underscore-joined tab/code names like "Luca_Mutabakat" or "kdv_kontrol"
+    if _BULLET_START_RE.match(cleaned) or any(ch in cleaned for ch in (">", "<", "%", "=")):
+        return True
+    prof = _resolve_profile(profile)
+    folded_raw = tr_ascii_fold(cleaned)
+    if prof.account_category_regex and re.match(
+        prof.account_category_regex, folded_raw, re.IGNORECASE
+    ):
+        return True
+
+    words = _fold_words(cleaned)
+    if not words:
+        return True
+    folded_phrase = " ".join(words)
+    header_phrases, header_tokens = _profile_header_sets(prof)
+    if folded_phrase in header_phrases:
+        return True
+    warn_kw = _profile_warning_keywords(prof)
+    if len(words) >= 5 and any(kw in folded_phrase for kw in warn_kw):
+        return True
+    if "fatura dedektifi" in folded_phrase or "xml vs muavin" in folded_phrase:
+        return True
+    if len(words) >= 8 and sum(1 for w in cleaned.split() if w[:1].islower()) >= 3:
+        return True
+    inactive_tokens = {
+        tok for m in prof.inactive_bucket_markers for tok in _fold_words(m) if len(tok) >= 2
+    }
+    label_tokens = header_tokens | inactive_tokens | {"tl", "usd", "eur", "try", "vs", "fark"}
+    return all(w in label_tokens for w in words)
+
+
+def is_non_entity_company(text: str, profile: ProfileConfig | None = None) -> bool:
+    """Return True if ``text`` is a software, tab, or accounting heading rather than a company."""
+    cleaned = normalize_whitespace(text)
+    if not cleaned or len(cleaned) < 2 or re.fullmatch(r"[\d.,/\-–—\s%]+", cleaned):
+        return True
+    if has_company_legal_suffix(cleaned):
+        return False
+    if is_structural_non_entity(cleaned, profile):
+        return True
     if len(cleaned.split()) == 1 and "_" in cleaned:
         return True
-    folded = re.sub(r"[_\W]+", " ", tr_ascii_fold(cleaned))
-    folded = re.sub(r"\s+", " ", folded).strip()
-    if not folded:
-        return True
-    if folded in COMPANY_NON_ENTITY_STOPWORDS:
-        return True
-    return folded in PERSON_PHRASE_STOPWORDS
+    folded_phrase = " ".join(_fold_words(cleaned))
+    return folded_phrase in {"luca", "luca defter", "luca mutabakat", "sheet", "sayfa", "logo"}
 
 
-def _strip_word_edge_punct(token: str) -> str:
-    return token.strip(" ,;:|()[]{}<>\"'«»“”`—–-")
-
-
-def _is_person_stopword_phrase(text: str) -> bool:
-    folded = re.sub(r"[^\w\s]+", " ", tr_ascii_fold(text))
-    folded = re.sub(r"\s+", " ", folded).strip()
-    if not folded:
-        return True
-    if folded in PERSON_PHRASE_STOPWORDS:
-        return True
-    words = folded.split()
-    return any(w in PERSON_WORD_STOPWORDS or w in _COMPANY_ONLY_TOKENS for w in words)
-
-
-def is_stopword_or_company_like_person(text: str) -> bool:
+def is_stopword_or_company_like_person(text: str, profile: ProfileConfig | None = None) -> bool:
     """Return True if ``text`` looks like a heading, accounting label, or company name."""
     cleaned = normalize_whitespace(text)
-    if not cleaned or len(cleaned) < 2:
+    if not cleaned or len(cleaned) < 2 or any(ch.isdigit() for ch in cleaned) or "@" in cleaned:
         return True
-    if any(ch.isdigit() for ch in cleaned):
-        return True
-    if "@" in cleaned:
-        return True
-    raw_tokens = [_strip_word_edge_punct(t) for t in cleaned.split()]
-    tokens = [t for t in raw_tokens if t]
+    tokens = [t.strip(" ,;:|()[]{}<>\"'«»“”`—–-") for t in cleaned.split()]
+    tokens = [t for t in tokens if t]
     if not tokens:
         return True
-    for tok in tokens:
-        low = tr_ascii_fold(tok)
-        if low in _COMPANY_ONLY_TOKENS:
-            return True
-    return _is_person_stopword_phrase(" ".join(tokens))
+    if any(tr_ascii_fold(t) in _COMPANY_ONLY_TOKENS for t in tokens):
+        return True
+    if is_structural_non_entity(cleaned, profile):
+        return True
+    prof = _resolve_profile(profile)
+    header_phrases, header_tokens = _profile_header_sets(prof)
+    words = _fold_words(" ".join(tokens))
+    if " ".join(words) in header_phrases:
+        return True
+    stop_words = _GEO_MONTH_DAY_WORDS | header_tokens | _COMPANY_ONLY_TOKENS
+    return any(w in stop_words for w in words)
 
 
-def is_valid_person_candidate(text: str, *, allow_single: bool = False) -> bool:
+def is_valid_person_candidate(
+    text: str,
+    *,
+    allow_single: bool = False,
+    profile: ProfileConfig | None = None,
+) -> bool:
     """Check whether ``text`` is a plausible 2–4 word Turkish/international person name."""
     cleaned = normalize_whitespace(text)
-    if not cleaned or "\n" in text:
+    if not cleaned or "\n" in text or re.search(r"[:;|/\\@=<>\d]", cleaned):
         return False
-    if re.search(r"[:;|/\\@=<>\d]", cleaned):
-        return False
-    tokens = [_strip_word_edge_punct(t) for t in cleaned.split()]
+    tokens = [t.strip(" ,;:|()[]{}<>\"'«»“”`—–-") for t in cleaned.split()]
     tokens = [t for t in tokens if t]
-    min_words = 1 if allow_single else 2
-    if not (min_words <= len(tokens) <= 4):
+    if not ((1 if allow_single else 2) <= len(tokens) <= 4):
         return False
-    # Reject single-letter words except middle initials like "M."
     for tok in tokens:
         bare = tok.rstrip(".")
         if len(bare) < 2 and not (len(bare) == 1 and tok.endswith(".") and tok[0].isupper()):
             return False
         if not _NAME_WORD_ANY_RE.match(tok):
             return False
-    return not is_stopword_or_company_like_person(" ".join(tokens))
+    return not is_stopword_or_company_like_person(" ".join(tokens), profile)
 
 
 def _fold_preserving_length(text: str) -> tuple[str, list[tuple[int, int]]]:
-    """Fold Turkish chars to ASCII lowercase keeping span mapping back to ``text``."""
     out: list[str] = []
     spans: list[tuple[int, int]] = []
-    i = 0
-    n = len(text)
+    i, n = 0, len(text)
     while i < n:
         ch = text[i]
         if ch in ("I", "i") and i + 1 < n and text[i + 1] == "\u0307":
@@ -1054,483 +660,324 @@ def _fold_preserving_length(text: str) -> tuple[str, list[tuple[int, int]]]:
         end = i + 1
         while end < n and unicodedata.combining(text[end]):
             end += 1
-        folded = tr_ascii_fold(unicodedata.normalize("NFC", text[i:end]))
-        if not folded:
-            i = end
-            continue
-        for fc in folded:
+        for fc in tr_ascii_fold(unicodedata.normalize("NFC", text[i:end])):
             out.append(fc)
             spans.append((i, end))
         i = end
     return "".join(out), spans
 
 
-def _is_boundary_before(folded_prefix: str) -> bool:
-    return bool(re.search(r"[:;|\t\r]\s*$|\n\s*\n\s*$", folded_prefix))
-
-
-def _token_looks_company_body(raw_tok: str, folded_tok: str) -> bool:
-    stripped = raw_tok.strip(".,;:|()[]{}<>\"'«»“”")
+def _is_dotted_company_abbrev(raw_tok: str) -> bool:
+    stripped = raw_tok.strip(" ,;:|()[]{}<>\"'«»“”")
     if not stripped:
         return False
-    # Strip inline numbering prefix like "1.BETA" before evaluating the brand token
-    stripped = _LEADING_NUMBER_PREFIX_RE.sub("", stripped)
-    if not stripped:
-        return False
-    low = tr_ascii_fold(stripped)
-    if low in _BOUNDARY_WORDS:
-        return False
-    if re.search(r"[:;|\t]", raw_tok):
-        return False
-    # Allow pure digits only if short? No, avoid pulling amounts/VKN/dates into company names
-    if re.fullmatch(r"[\d.,/\-]+", stripped):
-        return False
-    # Allow '&', '-', '/' between company body words only when surrounded (handled by caller)
-    if stripped in ("&", "-"):
+    if tr_ascii_fold(stripped) in _COMPANY_ABBREVS:
         return True
-    # Reject email/URL-like tokens
-    if "@" in raw_tok or "http://" in low or "https://" in low or "www." in low:
-        return False
-    # Company words generally start with an uppercase letter, are abbreviations, or are 've'
-    if low in ("ve", "of", "and", "the", "for", "und", "de", "la") or low in _COMPANY_ABBREVS:
+    bare = stripped.rstrip(".")
+    alpha = [ch for ch in (bare if stripped.endswith(".") else stripped) if ch.isalpha()]
+    if "." in bare and alpha and (all(ch.isupper() for ch in alpha) or stripped[0].isupper()):
         return True
-    # Reject lowercase sentence words like 'olan', 'icin', 'tarafindan'
-    return stripped[0].isupper() or (len(stripped) >= 2 and stripped.isupper())
+    return bool(stripped.endswith(".") and alpha and all(ch.isupper() for ch in alpha))
 
 
 def _ends_with_sentence_punct(raw_tok: str) -> bool:
-    if not raw_tok.endswith((".", "!", "?")):
+    if raw_tok.endswith(("!", "?")):
+        return True
+    return raw_tok.endswith(".") and not _is_dotted_company_abbrev(raw_tok)
+
+
+def _token_looks_company_body(raw_tok: str) -> bool:
+    stripped = _LEADING_NUMBER_PREFIX_RE.sub("", raw_tok.strip(".,;:|()[]{}<>\"'«»“”"))
+    if not stripped or re.search(r"[:;|\t]", raw_tok) or re.fullmatch(r"[\d.,/\-]+", stripped):
         return False
-    low = tr_ascii_fold(raw_tok.strip(" ,;:|()[]{}"))
-    return low not in _COMPANY_ABBREVS
+    low = tr_ascii_fold(stripped)
+    if low in _BOUNDARY_WORDS or "@" in raw_tok or "http://" in low or "https://" in low:
+        return False
+    if (
+        stripped in ("&", "-")
+        or low in ("ve", "of", "and", "the", "for")
+        or low in _COMPANY_ABBREVS
+    ):
+        return True
+    return stripped[0].isupper() or (len(stripped) >= 2 and stripped.isupper())
 
 
 def _is_plausible_company_body(body_text: str) -> bool:
     cleaned = body_text.strip(" ,;:|()[]{}<>\"'-–—")
-    if not cleaned:
-        return False
-    words = [w.strip(".,;:|()[]{}\"'") for w in cleaned.split() if w.strip(".,;:|()[]{}\"'")]
     meaningful = [
-        w
-        for w in words
-        if len(w) >= 2
-        and not w.isdigit()
-        and tr_ascii_fold(w) not in _LEADING_GLUE_WORDS
-        and tr_ascii_fold(w) not in _BOUNDARY_WORDS
-        and tr_ascii_fold(w) not in _COMPANY_ONLY_TOKENS
+        w.strip(".,;:|()[]{}\"'")
+        for w in cleaned.split()
+        if len(w.strip(".,;:|()[]{}\"'")) >= 2
+        and not w.strip(".,;:|()[]{}\"'").isdigit()
+        and tr_ascii_fold(w.strip(".,;:|()[]{}\"'")) not in _LEADING_GLUE_WORDS
+        and tr_ascii_fold(w.strip(".,;:|()[]{}\"'")) not in _BOUNDARY_WORDS
+        and tr_ascii_fold(w.strip(".,;:|()[]{}\"'")) not in _COMPANY_ONLY_TOKENS
     ]
-    if not meaningful:
-        return False
-    # Avoid capturing a standalone generic heading like "Ticaret A.Ş."? No, keep "Ticaret" if
-    # paired with another word, but reject bare "Anonim", "Limited", "Sirketi", "Firma".
-    alpha_count = sum(1 for ch in cleaned if ch.isalpha())
-    return alpha_count >= 2
+    return bool(meaningful) and sum(1 for ch in cleaned if ch.isalpha()) >= 2
 
 
-def extract_company_spans(text: str) -> list[tuple[int, int, str]]:
-    """Detect Turkish & international company names (including 2-line wrapped titles)."""
+def _dedupe_longest(items: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
+    items.sort(key=lambda it: (-(it[1] - it[0]), it[0]))
+    accepted: list[tuple[int, int, str]] = []
+    for start, end, val in items:
+        if not any(start < ae and end > as_ for as_, ae, _ in accepted):
+            accepted.append((start, end, val))
+    accepted.sort(key=lambda it: (it[0], it[1]))
+    return accepted
+
+
+def extract_company_spans(
+    text: str,
+    profile: ProfileConfig | None = None,
+) -> list[tuple[int, int, str]]:
+    """Detect Turkish & international company names (dot-chained, truncated, 2-line wrapped)."""
     if not text:
         return []
-
     folded, spans = _fold_preserving_length(text)
     if not folded:
         return []
 
-    raw_results: list[tuple[int, int, str]] = []
     suffix_spans: list[tuple[int, int]] = [m.span() for m in _LEGAL_SUFFIX_RE.finditer(folded)]
-
-    # Include uppercase dotless suffixes (AŞ, AS, OSB) mapped back to folded coordinates
     for um in _UPPER_DOTLESS_SUFFIX_RE.finditer(text):
-        u_start, u_end = um.span()
-        f_positions = [idx for idx, (os_, oe) in enumerate(spans) if oe > u_start and os_ < u_end]
-        if f_positions:
-            fs, fe = f_positions[0], f_positions[-1] + 1
-            if not any(fs < se and fe > ss for ss, se in suffix_spans):
-                suffix_spans.append((fs, fe))
-
+        f_pos = [idx for idx, (os_, oe) in enumerate(spans) if oe > um.start() and os_ < um.end()]
+        if f_pos and not any(f_pos[0] < se and f_pos[-1] + 1 > ss for ss, se in suffix_spans):
+            suffix_spans.append((f_pos[0], f_pos[-1] + 1))
     if not suffix_spans:
         return []
 
-    suffix_spans.sort(key=lambda pair: (pair[0], pair[1]))
-
-    # Merge contiguous/adjacent suffixes like "HOLDING A.S." or "SAN. VE TIC. A.S."
-    merged_suffixes: list[tuple[int, int]] = []
+    suffix_spans.sort()
+    merged: list[tuple[int, int]] = []
     for s, e in suffix_spans:
-        if merged_suffixes:
-            prev_s, prev_e = merged_suffixes[-1]
-            between = folded[prev_e:s]
-            if re.fullmatch(r"[\s,/\-.]*", between) and len(between) <= 6:
-                merged_suffixes[-1] = (prev_s, e)
+        if merged:
+            between = folded[merged[-1][1] : s]
+            if (re.fullmatch(r"[\s,/\-.]*", between) and len(between) <= 6) or (
+                between.count("\n") == 1 and re.fullmatch(r"\s*\n\s*", between)
+            ):
+                merged[-1] = (merged[-1][0], e)
                 continue
-            # Also bridge "HOLDING\nA.S." or "SAN. VE TIC.\nLTD. STI."
-            if between.count("\n") == 1 and re.fullmatch(r"\s*\n\s*", between):
-                merged_suffixes[-1] = (prev_s, e)
-                continue
-        merged_suffixes.append((s, e))
+        merged.append((s, e))
 
-    for suf_start, suf_end in merged_suffixes:
-        # Look backward up to ~180 chars (max 12 tokens), expanding to word boundary
-        window_start = max(0, suf_start - 180)
-        while window_start > 0 and not folded[window_start - 1].isspace():
-            window_start -= 1
-        prefix_folded = folded[window_start:suf_start]
-        prefix_orig_start = spans[window_start][0] if window_start < len(spans) else 0
+    results: list[tuple[int, int, str]] = []
+    for suf_start, suf_end in merged:
+        win = max(0, suf_start - 260)
+        while win > 0 and not folded[win - 1].isspace():
+            win -= 1
+        prefix_folded = folded[win:suf_start]
+        prefix_orig_start = spans[win][0] if win < len(spans) else 0
         suf_orig_start = spans[suf_start][0]
         suf_orig_end = spans[suf_end - 1][1]
+        same_line_before = folded[
+            suf_start - len(prefix_folded.split("\n")[-1]) : suf_start
+        ].strip()
 
-        # Track whether suffix starts near the beginning of a line (wrapped 2-line title)
-        line_start_before_suf = suf_start - len(prefix_folded.split("\n")[-1])
-        same_line_before_suf = folded[line_start_before_suf:suf_start]
-        newline_bridged = False
-
-        # Scan backward token by token over the prefix in original coordinates
         orig_prefix = text[prefix_orig_start:suf_orig_start]
         tokens = list(_TOKEN_RE.finditer(orig_prefix))
         collected: list[re.Match[str]] = []
-        max_tokens = 12
-        last_tok_end = len(orig_prefix)
-        crossed_newline = False
+        last_end = len(orig_prefix)
+        crossed_nl = False
 
-        for tok_match in reversed(tokens):
-            if len(collected) >= max_tokens:
+        for tm in reversed(tokens):
+            if len(collected) >= 18:
                 break
-            gap = orig_prefix[tok_match.end() : last_tok_end]
-            # Stop at hard separators in the gap
-            if re.search(r"[:;|\t\r]|--", gap):
-                break
-            if gap.count("\n") >= 2 or "\n\n" in gap:
+            gap = orig_prefix[tm.end() : last_end]
+            if re.search(r"[:;|\t\r]|--", gap) or gap.count("\n") >= 2:
                 break
             if "\n" in gap:
-                if crossed_newline:
+                if crossed_nl:
                     break
-                # Bridge across a single newline only if the next piece starts with a suffix
-                # or the previous line ends with a company continuation token (and is not a
-                # heading or the end of a previous company's legal suffix).
-                tok_low = tr_ascii_fold(tok_match.group(0).strip(".,;:|()[]{}"))
-                same_line_stripped = same_line_before_suf.strip()
-                prev_is_terminal_suffix = tok_low in _TERMINAL_LEGAL_TOKENS
-                prev_is_heading = (
-                    tok_low in PERSON_WORD_STOPWORDS and tok_low not in _COMPANY_CONTINUATION_TAIL
+                tok_low = tr_ascii_fold(tm.group(0).strip(".,;:|()[]{}"))
+                is_heading = (
+                    tok_low in _GEO_MONTH_DAY_WORDS and tok_low not in _COMPANY_CONTINUATION_TAIL
                 )
-                can_bridge = (
-                    not prev_is_terminal_suffix
-                    and not prev_is_heading
-                    and (
-                        (not same_line_stripped and tok_match.group(0)[:1].isupper())
+                if (
+                    tok_low in _TERMINAL_LEGAL_TOKENS
+                    or is_heading
+                    or not (
+                        (not same_line_before and tm.group(0)[:1].isupper())
                         or tok_low in _COMPANY_CONTINUATION_TAIL
                     )
-                )
-                if not can_bridge:
+                ):
                     break
-                crossed_newline = True
-                newline_bridged = True
+                crossed_nl = True
 
-            raw_tok = tok_match.group(0)
-            # Stop if token ends with separator or unmatched opening bracket
+            raw_tok = tm.group(0)
             if raw_tok.endswith((":", ";", "|", "—", "–")):
                 break
-            if raw_tok.startswith(("(", "[", "{")):
-                inner = raw_tok.lstrip("([{")
-                if not inner:
-                    break
-                raw_tok_check = inner
-            else:
-                raw_tok_check = raw_tok
-
-            if _ends_with_sentence_punct(raw_tok_check) and collected:
+            check = raw_tok.lstrip("([{")
+            if not check or _ends_with_sentence_punct(check):
                 break
-            if _ends_with_sentence_punct(raw_tok_check) and not collected:
-                # Punctuation like "Örnek." right before suffix is unlikely unless abbrev
-                break
-
-            tok_folded = tr_ascii_fold(raw_tok_check.strip(".,;:|()[]{}\"'"))
+            tok_folded = tr_ascii_fold(check.strip(".,;:|()[]{}\"'"))
             if tok_folded in _BOUNDARY_WORDS:
                 break
-            # Stop on "Adı:", "Satıcı:", etc. even if punctuation was attached inside
-            if ":" in raw_tok_check or ";" in raw_tok_check or "|" in raw_tok_check:
-                after_sep = re.split(r"[:;|]", raw_tok_check)[-1].strip()
-                if after_sep and _token_looks_company_body(after_sep, tr_ascii_fold(after_sep)):
-                    # Keep only the part after separator
-                    sep_pos = max(raw_tok.rfind(":"), raw_tok.rfind(";"), raw_tok.rfind("|"))
-                    sub_start = tok_match.start() + sep_pos + 1
-                    while (
-                        sub_start < tok_match.end()
-                        and text[prefix_orig_start + sub_start].isspace()
-                    ):
-                        sub_start += 1
-                    collected.append(
-                        _TOKEN_RE.match(orig_prefix, sub_start)  # type: ignore[arg-type]
-                    )
+
+            if ":" in check or ";" in check or "|" in check:
+                after = re.split(r"[:;|]", check)[-1].strip()
+                if after and _token_looks_company_body(after):
+                    sep = max(raw_tok.rfind(":"), raw_tok.rfind(";"), raw_tok.rfind("|"))
+                    sub = tm.start() + sep + 1
+                    while sub < tm.end() and orig_prefix[sub].isspace():
+                        sub += 1
+                    if m := _TOKEN_RE.match(orig_prefix, sub):
+                        collected.append(m)
                 break
 
-            # Stop on glued date/invoice-number prefix ("10/11/2026-XYZ2026000010127-Kuzey")
-            # keeping only the brand portion after the trailing '-'.
-            doc_prefix = _DOC_PREFIX_RE.match(raw_tok_check)
-            if doc_prefix is not None:
-                after_doc = raw_tok_check[doc_prefix.end() :]
-                if after_doc and _token_looks_company_body(after_doc, tr_ascii_fold(after_doc)):
-                    sub_start = (
-                        tok_match.start() + (len(raw_tok) - len(raw_tok_check)) + doc_prefix.end()
-                    )
-                    collected.append(
-                        _TOKEN_RE.match(orig_prefix, sub_start)  # type: ignore[arg-type]
-                    )
-                break
+            for prefix_re in (DATE_DOC_PREFIX_RE, _SHORT_DOC_PREFIX_RE, _LEADING_NUMBER_PREFIX_RE):
+                if pm := prefix_re.match(check):
+                    after = check[pm.end() :]
+                    if after and _token_looks_company_body(after):
+                        sub = tm.start() + (len(raw_tok) - len(check)) + pm.end()
+                        if m := _TOKEN_RE.match(orig_prefix, sub):
+                            collected.append(m)
+                    break
+            else:
+                if not _token_looks_company_body(check):
+                    break
+                collected.append(tm)
+                last_end = tm.start()
+                if raw_tok.startswith(("(", "[", "{")):
+                    break
+                continue
+            break
 
-            # Stop on "1.BETA" glued numbering prefix while keeping "BETA"
-            num_prefix = _LEADING_NUMBER_PREFIX_RE.match(raw_tok_check)
-            if num_prefix is not None:
-                after_num = raw_tok_check[num_prefix.end() :]
-                if after_num and _token_looks_company_body(after_num, tr_ascii_fold(after_num)):
-                    sub_start = (
-                        tok_match.start() + (len(raw_tok) - len(raw_tok_check)) + num_prefix.end()
-                    )
-                    collected.append(
-                        _TOKEN_RE.match(orig_prefix, sub_start)  # type: ignore[arg-type]
-                    )
-                break
-
-            if not _token_looks_company_body(raw_tok_check, tok_folded):
-                break
-
-            # Stop before unmatched leading bracket after capturing its inner word
-            collected.append(tok_match)
-            last_tok_end = tok_match.start()
-            if raw_tok.startswith(("(", "[", "{")):
-                break
-
-        # Drop None entries defensively
-        clean_collected = [m for m in collected if m is not None]
-        # Reverse to reading order
-        clean_collected.reverse()
-
-        # Trim leading glue words, '&', '-', quotes (keep ALL-CAPS brand words like "BİR")
-        while clean_collected:
-            head_raw = clean_collected[0].group(0).strip(" ,;:|()[]{}<>\"'-–—")
-            head_low = tr_ascii_fold(head_raw.rstrip("."))
-            is_glue = head_low in _LEADING_GLUE_WORDS and not (
-                head_raw.isupper() and head_low in ("bir", "bu", "su", "o", "da", "de")
-            )
-            if not head_raw or head_raw in ("&", "-") or is_glue:
-                clean_collected.pop(0)
+        collected.reverse()
+        while collected:
+            head = collected[0].group(0).strip(" ,;:|()[]{}<>\"'-–—")
+            head_low = tr_ascii_fold(head.rstrip("."))
+            keep_brand = head.isupper() and head_low in ("bir", "bu", "su", "o", "da", "de")
+            if (
+                not head
+                or head in ("&", "-")
+                or (head_low in _LEADING_GLUE_WORDS and not keep_brand)
+            ):
+                collected.pop(0)
             else:
                 break
-
-        # Trim leading bare opening bracket inside first token
-        if not clean_collected:
+        if not collected:
             continue
 
-        # Ensure if newline was bridged that we didn't accidentally pull a heading line
-        if newline_bridged and len(clean_collected) == 1:
-            only_tok = tr_ascii_fold(clean_collected[0].group(0).strip(".,;:|()[]{}"))
-            if only_tok in _BOUNDARY_WORDS or only_tok in PERSON_WORD_STOPWORDS:
-                continue
+        body_start = prefix_orig_start + collected[0].start()
+        while body_start < suf_orig_start and text[body_start] in " ([{<\"'«“\t\n":
+            body_start += 1
+        span_text = text[body_start:suf_orig_end]
+        if _is_plausible_company_body(
+            text[body_start:suf_orig_start]
+        ) and not is_non_entity_company(span_text, profile):
+            results.append((body_start, suf_orig_end, span_text))
 
-        body_start_orig = prefix_orig_start + clean_collected[0].start()
-        # Skip any leading opening paren/quote/space
-        while body_start_orig < suf_orig_start and text[body_start_orig] in " ([{<\"'«“\t\n ":
-            body_start_orig += 1
-
-        span_text = text[body_start_orig:suf_orig_end]
-        # Strip trailing unmatched punctuation, preserving legal suffix period
-        body_only = text[body_start_orig:suf_orig_start]
-        if not _is_plausible_company_body(body_only):
-            continue
-        if is_non_entity_company(span_text):
-            continue
-
-        # If a match spans a newline, make sure the first line isn't just a person/label stopword
-        if "\n" in span_text:
-            first_line = span_text.split("\n", 1)[0].strip()
-            if _is_person_stopword_phrase(first_line) and not any(
-                tr_ascii_fold(w.rstrip(".")) in _COMPANY_CONTINUATION_TAIL
-                for w in first_line.split()
-            ):
-                # Re-try using only text after the newline
-                nl_pos = span_text.find("\n")
-                tail_start = body_start_orig + nl_pos + 1
-                while tail_start < suf_orig_start and text[tail_start].isspace():
-                    tail_start += 1
-                tail_body = text[tail_start:suf_orig_start]
-                if _is_plausible_company_body(tail_body):
-                    body_start_orig = tail_start
-                    span_text = text[body_start_orig:suf_orig_end]
-                else:
-                    continue
-
-        raw_results.append((body_start_orig, suf_orig_end, span_text))
-
-    # Resolve overlaps: prefer longest spans first
-    raw_results.sort(key=lambda item: (-(item[1] - item[0]), item[0]))
-    accepted: list[tuple[int, int, str]] = []
-    for start, end, val in raw_results:
-        if any(start < ae and end > as_ for as_, ae, _ in accepted):
-            continue
-        accepted.append((start, end, val))
-    accepted.sort(key=lambda item: (item[0], item[1]))
-    return accepted
+    return _dedupe_longest(results)
 
 
 def _collect_name_tokens_after(
     text: str,
     start_pos: int,
-    *,
-    max_words: int = 4,
-    require_uniform_case: bool = False,
+    profile: ProfileConfig | None,
 ) -> tuple[int, int, str] | None:
-    """Collect 2–4 consecutive person name words starting at ``start_pos`` on the same line."""
-    # Stop at newline
-    nl_pos = text.find("\n", start_pos)
-    line_slice = text[start_pos:] if nl_pos == -1 else text[start_pos:nl_pos]
-
-    # Stop at hard delimiters inside the line
-    delim = re.search(r"[;|/\t<>@=]", line_slice)
-    if delim:
-        line_slice = line_slice[: delim.start()]
-
-    # Stop at colon except trailing whitespace right at start
-    colon = line_slice.find(":")
-    if colon != -1:
-        line_slice = line_slice[:colon]
-
-    tokens = list(_TOKEN_RE.finditer(line_slice))
+    nl = text.find("\n", start_pos)
+    line = text[start_pos:] if nl == -1 else text[start_pos:nl]
+    if delim := re.search(r"[;|/\t<>@=:]", line):
+        line = line[: delim.start()]
+    tokens = list(_TOKEN_RE.finditer(line))
     if len(tokens) < 2:
         return None
-
     picked: list[re.Match[str]] = []
-    for tok_match in tokens:
-        if len(picked) >= max_words:
-            break
-        raw = tok_match.group(0)
-        # Stop if token starts with separator/digit
+    for tm in tokens[:4]:
+        raw = tm.group(0)
         cleaned = raw.strip(" ,()[]{}\"'«»“”")
         if not cleaned or any(ch.isdigit() for ch in cleaned):
             break
-        # Reject the entire candidate if a company legal token appears immediately
         if tr_ascii_fold(cleaned) in _COMPANY_ONLY_TOKENS:
             return None
-        if require_uniform_case:
-            if not (_NAME_WORD_TITLE_RE.match(cleaned) or _NAME_WORD_UPPER_RE.match(cleaned)):
-                break
-        else:
-            if not _NAME_WORD_ANY_RE.match(cleaned):
-                break
-        # Reject stopwords immediately so "Sayın Genel Müdür" or "Alıcı KDV Matrahı" stop cleanly
-        if tr_ascii_fold(cleaned.rstrip(".")) in PERSON_WORD_STOPWORDS:
+        if not _NAME_WORD_ANY_RE.match(cleaned):
             break
-        picked.append(tok_match)
-        # Stop after trailing comma or period (unless single-letter initial like "M.")
+        if tr_ascii_fold(cleaned.rstrip(".")) in _GEO_MONTH_DAY_WORDS:
+            break
+        picked.append(tm)
         if raw.endswith((",", ";", ")")) or (raw.endswith(".") and len(cleaned.rstrip(".")) > 1):
             break
-
     if len(picked) < 2:
         return None
-
-    # Trim trailing whitespace/punctuation on the exact slice
-    span_start = start_pos + picked[0].start()
-    while span_start < start_pos + picked[0].end() and text[span_start] in " ,()[]{}\"'«»“”":
-        span_start += 1
-    span_end = start_pos + picked[-1].end()
-    while span_end > span_start and text[span_end - 1] in " ,.;:()[]{}\"'«»“”":
-        span_end -= 1
-
-    candidate = text[span_start:span_end]
-    if not is_valid_person_candidate(candidate):
-        return None
-    return (span_start, span_end, candidate)
+    s = start_pos + picked[0].start()
+    while s < start_pos + picked[0].end() and text[s] in " ,()[]{}\"'«»“”":
+        s += 1
+    e = start_pos + picked[-1].end()
+    while e > s and text[e - 1] in " ,.;:()[]{}\"'«»“”":
+        e -= 1
+    cand = text[s:e]
+    return (s, e, cand) if is_valid_person_candidate(cand, profile=profile) else None
 
 
-def extract_labeled_person_spans(text: str) -> list[tuple[int, int, str]]:
+def extract_labeled_person_spans(
+    text: str,
+    profile: ProfileConfig | None = None,
+) -> list[tuple[int, int, str]]:
     """Extract person names anchored by Turkish labels or professional titles."""
     if not text:
         return []
-
-    found: list[tuple[int, int, str]] = []
-    for match in _PERSON_LABEL_RE.finditer(text):
-        res = _collect_name_tokens_after(text, match.end(), max_words=4)
-        if res is not None:
-            found.append(res)
-
-    found.sort(key=lambda item: (-(item[1] - item[0]), item[0]))
-    accepted: list[tuple[int, int, str]] = []
-    for start, end, val in found:
-        if any(start < ae and end > as_ for as_, ae, _ in accepted):
-            continue
-        accepted.append((start, end, val))
-    accepted.sort(key=lambda item: (item[0], item[1]))
-    return accepted
+    found = [
+        res
+        for m in _PERSON_LABEL_RE.finditer(text)
+        if (res := _collect_name_tokens_after(text, m.end(), profile)) is not None
+    ]
+    return _dedupe_longest(found)
 
 
-def extract_aggressive_person_spans(text: str) -> list[tuple[int, int, str]]:
+def extract_aggressive_person_spans(
+    text: str,
+    profile: ProfileConfig | None = None,
+) -> list[tuple[int, int, str]]:
     """Extract label-less 2–4 word Title Case or ALL CAPS Turkish person name candidates."""
     if not text:
         return []
-
+    prof = _resolve_profile(profile)
+    _, header_tokens = _profile_header_sets(prof)
+    stop_tokens = _GEO_MONTH_DAY_WORDS | header_tokens | _COMPANY_ONLY_TOKENS
     found: list[tuple[int, int, str]] = []
-    line_offset = 0
+    offset = 0
     for line in text.splitlines(keepends=True):
-        clean_line = line.rstrip("\r\n")
-        tokens = list(_TOKEN_RE.finditer(clean_line))
-        idx = 0
-        while idx < len(tokens):
-            run: list[tuple[re.Match[str], str, str]] = []
+        tokens = list(_TOKEN_RE.finditer(line.rstrip("\r\n")))
+        i = 0
+        while i < len(tokens):
+            run: list[re.Match[str]] = []
             mode: str | None = None
-            j = idx
+            j = i
             while j < len(tokens) and len(run) < 4:
-                tok_m = tokens[j]
-                raw = tok_m.group(0)
-                if re.search(r"[:;|/\\@=<>]", raw):
-                    break
+                raw = tokens[j].group(0)
                 cleaned = raw.strip(" ,()[]{}\"'«»“”")
-                if not cleaned or any(ch.isdigit() for ch in cleaned):
-                    break
-                tok_bare = cleaned.rstrip(".")
-                if len(tok_bare) < 2 and not (
-                    len(tok_bare) == 1 and cleaned.endswith(".") and cleaned[0].isupper()
-                ):
-                    break
-                folded = tr_ascii_fold(tok_bare)
+                bare = cleaned.rstrip(".")
                 if (
-                    folded in PERSON_WORD_STOPWORDS
+                    re.search(r"[:;|/\\@=<>]", raw)
+                    or not cleaned
+                    or any(ch.isdigit() for ch in cleaned)
+                    or (len(bare) < 2 and not (len(bare) == 1 and cleaned.endswith(".")))
+                    or tr_ascii_fold(bare) in stop_tokens
                     or tr_ascii_fold(cleaned) in _COMPANY_ONLY_TOKENS
                 ):
                     break
-                if _NAME_WORD_TITLE_RE.match(cleaned) and not cleaned.isupper():
-                    tok_mode = "title"
-                elif _NAME_WORD_UPPER_RE.match(cleaned):
-                    tok_mode = "upper"
-                else:
+                tok_mode = (
+                    "title"
+                    if _NAME_WORD_TITLE_RE.match(cleaned) and not cleaned.isupper()
+                    else "upper"
+                    if _NAME_WORD_UPPER_RE.match(cleaned)
+                    else ""
+                )
+                if not tok_mode or (mode is not None and mode != tok_mode):
                     break
-                if mode is None:
-                    mode = tok_mode
-                elif mode != tok_mode:
-                    break
-                run.append((tok_m, raw, cleaned))
-                if raw.endswith((",", ";", ")")) or (raw.endswith(".") and len(tok_bare) > 1):
-                    j += 1
-                    break
+                mode = tok_mode
+                run.append(tokens[j])
                 j += 1
-
+                if raw.endswith((",", ";", ")")) or (raw.endswith(".") and len(bare) > 1):
+                    break
             if len(run) >= 2:
-                s = line_offset + run[0][0].start()
-                e = line_offset + run[-1][0].end()
+                s, e = offset + run[0].start(), offset + run[-1].end()
                 while s < e and text[s] in " ,()[]{}\"'«»“”":
                     s += 1
                 while e > s and text[e - 1] in " ,.;:()[]{}\"'«»“”":
                     e -= 1
-                candidate = text[s:e]
-                if is_valid_person_candidate(candidate):
-                    found.append((s, e, candidate))
-                idx = j
+                cand = text[s:e]
+                if is_valid_person_candidate(cand, profile=profile):
+                    found.append((s, e, cand))
+                i = j
             else:
-                idx += 1
-        line_offset += len(line)
-
-    found.sort(key=lambda item: (-(item[1] - item[0]), item[0]))
-    accepted: list[tuple[int, int, str]] = []
-    for start, end, val in found:
-        if any(start < ae and end > as_ for as_, ae, _ in accepted):
-            continue
-        accepted.append((start, end, val))
-    accepted.sort(key=lambda item: (item[0], item[1]))
-    return accepted
+                i += 1
+        offset += len(line)
+    return _dedupe_longest(found)

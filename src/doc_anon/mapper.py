@@ -17,6 +17,7 @@ class EntityPreview:
     raw_text: str
     alias: str
     count: int
+    source: str = ""
 
 
 @dataclass(slots=True)
@@ -33,9 +34,8 @@ class AnonResult:
 
 _WHITESPACE_RE = re.compile(r"[\s\u00a0\u2007\u202f]+")
 _NUMERIC_CATEGORIES = frozenset({"VKN", "TCKN", "MERSIS", "TEL"})
-_INNER_PUNCT_RE = re.compile(r"[.,;:|/\\\-–—_]+")
+_INNER_PUNCT_RE = re.compile(r"[.,;:|/\\\-–—_()\[\]{}]+")
 _MIN_PREFIX_CHARS = 18
-_MIN_PREFIX_WORDS = 3
 
 # Applied AFTER punctuation is normalized to single spaces and text is ASCII-folded.
 _LEGAL_SUFFIX_CANON: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -61,6 +61,13 @@ _LEGAL_SUFFIX_CANON: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bo\s+s\s+b(?=$|\s)"), "osb"),
 )
 
+_TRUNCATED_SUFFIX_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\blimited\s+s(?:i(?:r(?:k(?:e(?:t)?)?)?)?)?$"), "ltd sti"),
+    (re.compile(r"\blimit(?:e(?:d)?)?$"), "ltd sti"),
+    (re.compile(r"\banonim\s+s(?:i(?:r(?:k(?:e(?:t)?)?)?)?)?$"), "a s"),
+    (re.compile(r"\bltd\s+st$"), "ltd sti"),
+)
+
 _TR_ASCII_TABLE = str.maketrans(
     {
         "ç": "c",
@@ -80,6 +87,24 @@ def normalize_whitespace(text: str) -> str:
     """Normalize Unicode to NFC and collapse spaces including NBSP."""
     nfc = unicodedata.normalize("NFC", text)
     return _WHITESPACE_RE.sub(" ", nfc).strip()
+
+
+def record_preview(
+    preview_map: dict[tuple[str, str], tuple[str, int, str]],
+    category: str,
+    raw_text: str,
+    alias: str,
+    source: str,
+) -> None:
+    """Aggregate preview occurrences sharing the same ``(category, alias)`` key."""
+    display = normalize_whitespace(raw_text)
+    key = (category, alias)
+    if key in preview_map:
+        existing_display, count, existing_src = preview_map[key]
+        best = display if len(display) > len(existing_display) else existing_display
+        preview_map[key] = (best, count + 1, existing_src or source)
+    else:
+        preview_map[key] = (display, 1, source)
 
 
 def tr_casefold(text: str) -> str:
@@ -129,14 +154,13 @@ def tr_casefold_with_offsets(text: str) -> tuple[str, list[tuple[int, int]]]:
 def normalize_company_key(value: str) -> str:
     """Canonicalize Turkish/international company names for deterministic mapping."""
     cleaned = normalize_whitespace(value)
-    folded = tr_ascii_fold(cleaned)
-    # Strip trailing invisible/punctuation noise, flatten all inner dots/commas/dashes
+    folded = tr_ascii_fold(cleaned).replace("…", " ")
     folded = _INNER_PUNCT_RE.sub(" ", folded)
-    folded = _WHITESPACE_RE.sub(" ", folded).strip(" \"'()[]{}<>«»“”")
-    # Handle stuck Turkish legal suffixes like "ticas" -> "tic a s" or "ltdsti" -> "ltd sti"
+    folded = _WHITESPACE_RE.sub(" ", folded).strip(" \"'<>«»“”")
     folded = re.sub(r"\bticas$", "tic a s", folded)
     folded = re.sub(r"\bsanas$", "san a s", folded)
     folded = re.sub(r"\bltdsti$", "ltd sti", folded)
+    folded = re.sub(r"\bsanve\b", "san ve", folded)
     for pattern, repl in _LEGAL_SUFFIX_CANON:
         folded = pattern.sub(repl, folded)
     return _WHITESPACE_RE.sub(" ", folded).strip()
@@ -145,8 +169,8 @@ def normalize_company_key(value: str) -> str:
 def normalize_key(category: str, value: str) -> str:
     """Produce a canonical lookup key for consistent cross-file anonymization."""
     cat = category.upper()
-    if cat == "IBAN":
-        return re.sub(r"\s+", "", value).upper()
+    if cat in ("IBAN", "PLAKA"):
+        return _WHITESPACE_RE.sub("", value).upper()
     if cat in _NUMERIC_CATEGORIES:
         return re.sub(r"\D+", "", value)
     if cat == "EPOSTA":
@@ -157,7 +181,16 @@ def normalize_key(category: str, value: str) -> str:
 
 
 def _is_prefix_eligible(key: str) -> bool:
-    return len(key) >= _MIN_PREFIX_CHARS or len(key.split()) >= _MIN_PREFIX_WORDS
+    words = len(key.split())
+    return (len(key) >= _MIN_PREFIX_CHARS and words >= 2) or words >= 3
+
+
+def _canonical_truncated_key(key: str) -> str | None:
+    """If ``key`` ends with a truncated Turkish legal suffix, map it to its full form."""
+    for pattern, repl in _TRUNCATED_SUFFIX_MAP:
+        if pattern.search(key):
+            return pattern.sub(repl, key)
+    return None
 
 
 def _match_unique_firma_prefix(key: str, bucket: dict[str, str]) -> str | None:
@@ -165,10 +198,25 @@ def _match_unique_firma_prefix(key: str, bucket: dict[str, str]) -> str | None:
 
     Returns an existing alias only when there is a single unambiguous match
     (either ``key`` is a unique prefix of one longer existing key, or a unique
-    eligible shorter existing key is a prefix of ``key``).
+    eligible shorter existing key is a prefix of ``key``). Also reconciles truncated
+    Turkish legal suffixes (``limited si`` -> ``ltd sti``, ``anonim si`` -> ``a s``)
+    when the body matches exactly one existing ``FIRMA`` entry.
     """
     if not bucket:
         return None
+
+    # Direction 0: truncated legal suffix mapped to canonical full suffix
+    if _is_prefix_eligible(key):
+        expanded = _canonical_truncated_key(key)
+        if expanded is not None and expanded in bucket:
+            return bucket[expanded]
+        reverse_matches = {
+            alias
+            for existing_key, alias in bucket.items()
+            if _is_prefix_eligible(existing_key) and _canonical_truncated_key(existing_key) == key
+        }
+        if len(reverse_matches) == 1:
+            return next(iter(reverse_matches))
 
     # Direction 1: new (possibly truncated) key is a prefix of existing longer key(s)
     if _is_prefix_eligible(key):
@@ -192,7 +240,6 @@ def _match_unique_firma_prefix(key: str, bucket: dict[str, str]) -> str | None:
     ]
     shorter_aliases = {alias for _ek, alias in shorter_matches}
     if len(shorter_aliases) == 1:
-        # Also verify the matched short key does not already match another distinct alias
         matched_short = shorter_matches[0][0]
         competing = {
             alias
@@ -210,6 +257,7 @@ class AnonMapper:
     def __init__(self, initial_mappings: dict[str, dict[str, str]] | None = None) -> None:
         self._mappings: dict[str, dict[str, str]] = {}
         self._counters: dict[str, int] = {}
+        self._originals: dict[tuple[str, str], str] = {}
         if initial_mappings:
             for category, entries in initial_mappings.items():
                 cat = category.upper()
@@ -236,18 +284,42 @@ class AnonMapper:
             return _match_unique_firma_prefix(key, bucket)
         return None
 
+    def iter_known_terms(
+        self,
+        categories: tuple[str, ...] = ("FIRMA", "KISI"),
+    ) -> list[tuple[str, str, str]]:
+        """Return ``(category, term, alias)`` entries already registered in this mapper.
+
+        Prefers the original surface form seen during the current session when available;
+        falls back to the persisted normalized key for entries loaded from ``mapping.json``.
+        """
+        out: list[tuple[str, str, str]] = []
+        for cat in categories:
+            c_up = cat.upper()
+            bucket = self._mappings.get(c_up)
+            if not bucket:
+                continue
+            for key, alias in bucket.items():
+                term = self._originals.get((c_up, key), key)
+                if term and alias:
+                    out.append((c_up, term, alias))
+        out.sort(key=lambda item: (-len(item[1]), item[0], item[1]))
+        return out
+
     def get_or_create(self, category: str, value: str, explicit_alias: str = "") -> str:
         """Return the stable alias for ``(category, value)``, creating one if absent."""
         cat = category.upper()
         key = normalize_key(cat, value)
         bucket = self._mappings.setdefault(cat, {})
         if key in bucket:
+            self._originals.setdefault((cat, key), normalize_whitespace(value))
             return bucket[key]
 
         if cat == "FIRMA" and not explicit_alias.strip():
             matched_alias = _match_unique_firma_prefix(key, bucket)
             if matched_alias is not None:
                 bucket[key] = matched_alias
+                self._originals.setdefault((cat, key), normalize_whitespace(value))
                 return matched_alias
 
         alias = explicit_alias.strip()
@@ -260,6 +332,7 @@ class AnonMapper:
             self._counters[cat] = next_idx
 
         bucket[key] = alias
+        self._originals[(cat, key)] = normalize_whitespace(value)
         return alias
 
     def to_dict(self) -> dict[str, dict[str, str]]:

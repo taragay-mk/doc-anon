@@ -13,7 +13,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from . import __version__
-from .config import load_rules
+from .config import load_profile, load_rules
 from .mapper import AnonMapper, AnonResult
 from .ollama_ner import DEFAULT_OLLAMA_TIMEOUT, DEFAULT_OLLAMA_URL, OllamaError
 from .pdf_anon import anonymize_pdf
@@ -103,6 +103,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--ollama-url",
         default=DEFAULT_OLLAMA_URL,
         help=f"Ollama sunucu adresi (varsayılan: {DEFAULT_OLLAMA_URL})",
+    )
+    parser.add_argument(
+        "--profile",
+        default="tr-muhasebe",
+        choices=("tr-muhasebe", "generic"),
+        help="Yerleşik alan profili (varsayılan: tr-muhasebe)",
     )
     parser.add_argument(
         "--ollama-timeout",
@@ -266,6 +272,7 @@ def _render_dry_run_details(console: Console, results: list[AnonResult]) -> None
         detail_table.add_column("Tür", style="cyan", no_wrap=True)
         detail_table.add_column("Tespit Edilen Metin", ratio=1, overflow="fold")
         detail_table.add_column("Önerilen Takma Ad", style="green", no_wrap=True)
+        detail_table.add_column("Kaynak", style="dim", no_wrap=True)
         detail_table.add_column("Adet", justify="right", no_wrap=True)
 
         for preview in item.previews:
@@ -273,6 +280,7 @@ def _render_dry_run_details(console: Console, results: list[AnonResult]) -> None
                 preview.category,
                 preview.raw_text,
                 preview.alias,
+                preview.source or "-",
                 str(preview.count),
             )
         console.print(detail_table)
@@ -382,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
                 "sıfır ayarlı otomatik tespit ile devam ediliyor."
             )
         rules = load_rules(args.rules)
+        active_profile = load_profile(args.profile)
         if args.aggressive_names:
             rules.aggressive_names = True
         mapper = AnonMapper.load(args.map_file) if args.map_file is not None else AnonMapper()
@@ -415,6 +424,7 @@ def main(argv: list[str] | None = None) -> int:
                     ollama_model=active_model,
                     ollama_url=args.ollama_url,
                     ollama_timeout=args.ollama_timeout,
+                    profile=active_profile,
                 )
             else:
                 res = anonymize_xlsx(
@@ -427,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
                     ollama_model=active_model,
                     ollama_url=args.ollama_url,
                     ollama_timeout=args.ollama_timeout,
+                    profile=active_profile,
                 )
             if extra_warnings:
                 res.warnings = [*extra_warnings, *res.warnings]

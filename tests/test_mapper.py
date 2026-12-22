@@ -72,3 +72,33 @@ def test_iban_spaced_and_compact_share_alias_and_persist(tmp_path: Path) -> None
     loaded = AnonMapper.load(map_path)
     assert loaded.get_or_create("IBAN", compact) == "IBAN_01"
     assert loaded.get_or_create("IBAN", "TR000000000000000000000001") == "IBAN_02"
+
+
+def test_normalize_company_key_symmetric_parens_and_truncated_suffix() -> None:
+    from doc_anon.mapper import normalize_company_key
+
+    for raw in (
+        "Tutar (TL)",
+        "391 XML DIŞI (Ters / Virman / Kapanış)",
+        "Örnek (Grup) A.Ş.",
+    ):
+        key = normalize_company_key(raw)
+        assert "(" not in key
+        assert ")" not in key
+
+    mapper = AnonMapper()
+    full = "KARTAL MAKİNA VE ENDÜSTRİYEL ÜRÜNLER SANAYİ DIŞ TİCARET LİMİTED ŞİRKETİ"
+    trunc = "KARTAL MAKİNA VE ENDÜSTRİYEL ÜRÜNLER SANAYİ DIŞ TİCARET LİMİT"
+    assert mapper.get_or_create("FIRMA", full) == "FIRMA_01"
+    assert mapper.get_or_create("FIRMA", trunc) == "FIRMA_01"
+
+
+def test_mapper_iter_known_terms_and_plaka_normalization() -> None:
+    mapper = AnonMapper()
+    assert mapper.get_or_create("PLAKA", "06 ab 123") == "PLAKA_01"
+    assert mapper.get_or_create("PLAKA", "06  AB  123") == "PLAKA_01"
+    assert mapper.get_or_create("PLAKA", "06AB123") == "PLAKA_01"
+    assert mapper.get_or_create("KISI", "DENİZ YILMAZ") == "KISI_01"
+
+    known = mapper.iter_known_terms(("KISI", "FIRMA"))
+    assert known == [("KISI", "DENİZ YILMAZ", "KISI_01")]

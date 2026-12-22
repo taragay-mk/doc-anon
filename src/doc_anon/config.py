@@ -1,9 +1,11 @@
-"""Configuration schema and TOML loader for doc-anon rules."""
+"""Configuration schema, TOML rule loader, and built-in domain profile loader."""
 
 from __future__ import annotations
 
+import importlib.resources as resources
 import tomllib
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -17,8 +19,99 @@ class DetectorConfig:
     mersis: bool = True
     email: bool = True
     phone: bool = True
+    enable_plate: bool = True
     detect_companies: bool = True
     detect_persons: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ProfileConfig:
+    """Loaded domain profile controlling voucher prefixes, stopwords, and hints."""
+
+    name: str
+    version: int = 1
+    voucher_prefixes: tuple[str, ...] = ()
+    bucket_tags: tuple[str, ...] = ()
+    inactive_bucket_markers: tuple[str, ...] = ()
+    einvoice_no_regex: str = ""
+    account_category_regex: str = ""
+    header_stopwords: frozenset[str] = frozenset()
+    warning_keywords: frozenset[str] = frozenset()
+    sector_hints: frozenset[str] = frozenset()
+    plate_false_positive_codes: frozenset[str] = frozenset()
+    legal_suffixes_full: tuple[str, ...] = ()
+    legal_suffixes_truncated: tuple[str, ...] = ()
+    optional_institutions: tuple[str, ...] = ()
+
+
+def _load_str_tuple(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return ()
+    return tuple(item.strip() for item in raw if isinstance(item, str) and item.strip())
+
+
+def _load_str_frozenset(raw: object, *, uppercase: bool = False) -> frozenset[str]:
+    items = _load_str_tuple(raw)
+    if uppercase:
+        return frozenset(item.upper() for item in items)
+    return frozenset(items)
+
+
+@lru_cache(maxsize=8)
+def load_profile(name: str = "tr-muhasebe") -> ProfileConfig:
+    """Load a built-in profile by name via ``importlib.resources``.
+
+    Supports ``"tr-muhasebe"`` (default) and ``"generic"`` (isolated minimal profile).
+    """
+    key = name.strip().lower()
+    if key == "generic":
+        return ProfileConfig(name="generic", version=1)
+
+    filename_map = {
+        "tr-muhasebe": "tr_muhasebe.toml",
+        "tr_muhasebe": "tr_muhasebe.toml",
+    }
+    filename = filename_map.get(key)
+    if filename is None:
+        raise ValueError(
+            f"Bilinmeyen profil: '{name}'. Desteklenen profiller: tr-muhasebe, generic"
+        )
+
+    resource = resources.files("doc_anon").joinpath("profiles", filename)
+    raw_text = resource.read_text(encoding="utf-8")
+    data = tomllib.loads(raw_text)
+
+    profile_sec = data.get("profile", {}) if isinstance(data.get("profile"), dict) else {}
+    vouchers_sec = data.get("vouchers", {}) if isinstance(data.get("vouchers"), dict) else {}
+    patterns_sec = data.get("patterns", {}) if isinstance(data.get("patterns"), dict) else {}
+    stop_sec = data.get("stopwords", {}) if isinstance(data.get("stopwords"), dict) else {}
+    legal_sec = (
+        data.get("legal_suffixes", {}) if isinstance(data.get("legal_suffixes"), dict) else {}
+    )
+    inst_sec = (
+        data.get("optional_institutions", {})
+        if isinstance(data.get("optional_institutions"), dict)
+        else {}
+    )
+
+    return ProfileConfig(
+        name=str(profile_sec.get("name", key)),
+        version=int(profile_sec.get("version", 1)),
+        voucher_prefixes=_load_str_tuple(vouchers_sec.get("prefixes")),
+        bucket_tags=_load_str_tuple(vouchers_sec.get("bucket_tags")),
+        inactive_bucket_markers=_load_str_tuple(vouchers_sec.get("inactive_bucket_markers")),
+        einvoice_no_regex=str(patterns_sec.get("einvoice_no_regex", "")),
+        account_category_regex=str(patterns_sec.get("account_category_regex", "")),
+        header_stopwords=_load_str_frozenset(stop_sec.get("headers")),
+        warning_keywords=_load_str_frozenset(stop_sec.get("warning_keywords")),
+        sector_hints=_load_str_frozenset(stop_sec.get("sector_hints")),
+        plate_false_positive_codes=_load_str_frozenset(
+            stop_sec.get("plate_false_positive_codes"), uppercase=True
+        ),
+        legal_suffixes_full=_load_str_tuple(legal_sec.get("full")),
+        legal_suffixes_truncated=_load_str_tuple(legal_sec.get("truncated")),
+        optional_institutions=_load_str_tuple(inst_sec.get("names")),
+    )
 
 
 @dataclass(slots=True)
@@ -99,6 +192,7 @@ def _validate_detectors(raw: object) -> DetectorConfig:
         "mersis",
         "email",
         "phone",
+        "enable_plate",
         "detect_companies",
         "detect_persons",
     }

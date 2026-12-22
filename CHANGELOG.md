@@ -1,0 +1,20 @@
+# Changelog
+
+Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) ve [Semantic Versioning](https://semver.org/) ilkelerini izler.
+
+## [0.2.0] - Unreleased (`refactor/pipeline`)
+
+### Eklendi
+- **Ortak veri modelleri (`src/doc_anon/models.py`):** Offset korumalı `TextSegment`, `SegmentedRecord` (`party_segments`) ve `Candidate` (`text`, `kind`, `source`, `confidence`) yapıları.
+- **Yerleşik alan profili (`src/doc_anon/profiles/tr_muhasebe.toml` + `--profile`):** Genel Türkçe muhasebe stopword'leri, fiş önekleri (`PS`/`MF`/`SF`/`AF`/`YF`), kova etiketleri (`UTTS`, `PS/UTTS`, `UTTS (PS)`), pasif kova belirteçleri (`XML DIŞI`, `MF/ÖKC`, `KKEG`, `BİNEK`), sektör ipuçları ve plaka yanlış pozitif kodları. `generic` profili desteklenir.
+- **Offset korumalı `Segmenter` (`src/doc_anon/segmenter.py`):** `|` ayırıcısı, tarih+belge no (`has_einvoice_prefix`), `PS`/`MF` fiş+tarih önekleri ve güvenli gövde içi ` / ` çift taraf ayracını karakter offset'lerini koruyarak parçalar.
+- **Deterministik Türk araç plakası dedektörü (`PLAKA_XX`):** `01..81` il kodu, `[A-PRSTUVYZ]` harf/rakam uzunluk doğrulaması, birim kodu yanlış pozitif süzgeci (`TL`, `KG`, `NO` vb.) ve boşluksuz büyük harf normalizasyonu.
+- **`--dry-run` `Kaynak` sütunu:** Her tespitin hangi katmandan (`rules`, `checksum`, `regex`, `legal_suffix`, `table_anchor`, `bucket_rule`, `einvoice_prefix`, `mapper_known`, `profile_rule`, `ollama`) geldiği gösterilir.
+- **Sentetik uçtan uca golden testi (`tests/test_pipeline_e2e.py`):** Ortak `mapping.json` ile ardışık PDF → XLSX anonimleştirme akışı.
+
+### Değiştirildi
+- **`entities.py` sadeleştirmesi (`1536` → `987` satır):** Sabit kodlanmış büyük muhasebe stopword listeleri `tr-muhasebe` profiline taşındı; nokta-zincirli kısaltmalar ve kesik hukuki ekler (`LİMİTED Şİ`, `LİMİT`) korundu.
+- **`table_context.py` yeniden kurulumu:** Yapışkan `in_utts_section` durum kilidi tamamen kaldırıldı; tüm çıkarım `segment_text()` üzerine taşındı.
+- **Hedefli Ollama NER (`ollama_ner.py`):** Tüm belgeyi chunk'lar halinde göndermek yerine yalnızca `Segmenter` ve kural motorundan artakalan belirsiz kısa gövdeler (`MF 66 23/11 ...` gibi) `classify_ambiguous_bodies()` ile tek toplu JSON çağrısında sınıflandırılır (`source="ollama"`).
+- **`mapper.py` ve `detectors.py`:** Simetrik parantez temizliği, `iter_known_terms()` ile çapraz dosya/sekme `KISI_XX`/`FIRMA_XX` yayılımı, `_TRUNCATED_SUFFIX_MAP` tekil önek uzlaştırması ve Unicode-uyumlu güvenli sınır eşleşmesi.
+- **`pdf_anon.py` ve `xlsx_anon.py`:** Dar tek satırlık PDF kutularında `4.0pt` kademeli küçültme + sessiz `insert_text` baseline yedeği; XLSX'te sekme bazlı kompakt formül uyarısı gruplaması ve `SUMIF`/`COUNTIF` yanlış pozitif önleme.

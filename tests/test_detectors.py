@@ -61,6 +61,44 @@ def test_detects_all_categories_and_ignores_invalid_numbers() -> None:
     assert "ANKARA" not in [s.text for s in spans]
 
 
+def test_turkish_license_plate_detection_and_false_positives() -> None:
+    from doc_anon.detectors import anonymize_text, is_valid_tr_plate
+    from doc_anon.mapper import AnonMapper
+
+    for valid in ("06 AB 123", "34 KLM 45", "01 A 1234", "34 B 12345"):
+        assert is_valid_tr_plate(valid) is True, f"Should accept {valid!r}"
+
+    for invalid in (
+        "00 AB 123",
+        "82 AB 123",
+        "50 TL 100",
+        "20 KG 250",
+        "12 NO 100",
+        "30/11/2026",
+        "ABC2026000001468",
+        "06 QWE 12",
+    ):
+        assert is_valid_tr_plate(invalid) is False, f"Should reject {invalid!r}"
+
+    rules = AnonRules()
+    mapper = AnonMapper()
+    masked, counts = anonymize_text("MF 1 04/11 06 AB 123 HGS YÜKLEME", rules, mapper)
+    assert masked == "MF 1 04/11 PLAKA_01 HGS YÜKLEME"
+    assert counts["PLAKA"] == 1
+
+    # Different spacing maps to the exact same PLAKA alias
+    masked2, _ = anonymize_text("Araç 06  AB   123 yakıt", rules, mapper)
+    assert masked2 == "Araç PLAKA_01 yakıt"
+
+    # Must not collide with VKN, TCKN, IBAN, or false-positive unit codes
+    safe_text = (
+        f"50 TL 100 | 20 KG 250 | 12 NO 100 | 30/11/2026 | "
+        f"ABC2026000001468 | {VALID_VKN} | {VALID_TCKN} | {VALID_IBAN}"
+    )
+    spans = detect_sensitive_spans(safe_text, rules)
+    assert all(s.category != "PLAKA" for s in spans)
+
+
 def test_dated_16_digit_invoice_number_is_not_mersis() -> None:
     rules = AnonRules()
     inv_line = "25/11/2026-0092026000012345-Deneme Iletisim Hizmetleri A.S."
